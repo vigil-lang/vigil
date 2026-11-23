@@ -1,4 +1,4 @@
-# Counts the files opened by each process; `vigil run` shows the map.
+# Counts the files opened by each process; bpftool shows the map.
 from std.bpf import KprobeContext, pid_tgid
 
 map opens: Hash[u32, u64](max_entries=10240)

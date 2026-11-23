@@ -1,5 +1,5 @@
-# `@property` functions: their parameters are data, which `vigil test`
-# generates, and `@requires` filters the cases.
+# `@property` functions: their parameters are data, which a test runner
+# would generate, and `@requires` filters the cases.
 from std.fixed import q8_8
 
 struct Point:

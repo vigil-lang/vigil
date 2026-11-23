@@ -16,9 +16,9 @@ def firewall(ctx: XdpContext) -> XdpAction:
         return XdpAction.DROP
     return XdpAction.PASS
 
-# Properties, which `vigil test examples/xdp_firewall.vg` runs on generated
-# packets in the simulator (`run` is for tests only: the program above is
-# what gets loaded).
+# Properties, for a test runner to check on generated packets (`vigil`
+# type-checks them; `run` is for tests only: the program above is what
+# gets loaded).
 from std.testing import Packet, Trace
 
 # A blocked source is dropped, every time, and each drop is counted.

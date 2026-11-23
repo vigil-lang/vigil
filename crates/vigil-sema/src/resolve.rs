@@ -87,8 +87,7 @@ pub enum Builtin {
     /// `@mut` method
     Old,
     /// `run(program, packet)`: the verdict of an XDP or TC program on a
-    /// packet of `std.testing`. In tests only, run by the simulator of the
-    /// full Vigil.
+    /// packet of `std.testing`. In tests only; `vigil` does not run tests.
     Run,
     /// `set_time(ns)`: what `bpf_ktime_get_ns` returns from then on in the
     /// simulator. In tests only.

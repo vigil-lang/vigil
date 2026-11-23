@@ -124,10 +124,10 @@ pub enum MapMethod {
     /// `index` without return, or goes on if there is none
     TailCall,
     /// `count() -> u64` on a ring buffer, in tests only: the events emitted
-    /// so far in the simulator of the full Vigil
+    /// so far, for a test simulator (`vigil` has none)
     Count,
-    /// `last() -> V?` on a ring buffer, in tests only: the last event emitted
-    /// in the simulator of the full Vigil
+    /// `last() -> V?` on a ring buffer, in tests only: the last event emitted,
+    /// for a test simulator (`vigil` has none)
     Last,
 }
 
@@ -160,8 +160,8 @@ impl MapMethod {
         }
     }
 
-    /// whether only tests may call the method, because it reads the
-    /// simulator of the full Vigil
+    /// whether only tests may call the method, because it reads the events
+    /// a test simulator recorded
     pub fn test_only(self) -> bool {
         matches!(self, MapMethod::Count | MapMethod::Last)
     }

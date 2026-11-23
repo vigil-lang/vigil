@@ -9,7 +9,7 @@ expression: output
     │            ──────┬──────  
     │                  ╰──────── reached from the program `uses_tests`
     │ 
-    │ Note: `run`, `set_time`, and `count` and `last` of events drive the simulator of `vigil test`: `@test` and `@property` functions, and the functions they call, use them
+    │ Note: `run`, `set_time`, and `count` and `last` of events are for tests: only `@test` and `@property` functions, and the functions they call, may use them
 ────╯
 [E0417] Error: `set_time` is for tests
     ╭─[ main.vg:25:5 ]
@@ -18,7 +18,7 @@ expression: output
     │     ─────┬─────  
     │          ╰─────── in the program `uses_tests`
     │ 
-    │ Note: `run`, `set_time`, and `count` and `last` of events drive the simulator of `vigil test`: `@test` and `@property` functions, and the functions they call, use them
+    │ Note: `run`, `set_time`, and `count` and `last` of events are for tests: only `@test` and `@property` functions, and the functions they call, may use them
 ────╯
 [E0417] Error: `count` is for tests
     ╭─[ main.vg:32:8 ]
@@ -27,7 +27,7 @@ expression: output
     │        ──────┬─────  
     │              ╰─────── in the program `reads_events`
     │ 
-    │ Note: `run`, `set_time`, and `count` and `last` of events drive the simulator of `vigil test`: `@test` and `@property` functions, and the functions they call, use them
+    │ Note: `run`, `set_time`, and `count` and `last` of events are for tests: only `@test` and `@property` functions, and the functions they call, may use them
 ────╯
 [E0417] Error: `last` is for tests
     ╭─[ main.vg:34:11 ]
@@ -36,7 +36,7 @@ expression: output
     │           ─────┬─────  
     │                ╰─────── in the program `reads_events`
     │ 
-    │ Note: `run`, `set_time`, and `count` and `last` of events drive the simulator of `vigil test`: `@test` and `@property` functions, and the functions they call, use them
+    │ Note: `run`, `set_time`, and `count` and `last` of events are for tests: only `@test` and `@property` functions, and the functions they call, may use them
 ────╯
 [E0401] Error: `Array` maps have no method `count`
     ╭─[ main.vg:41:18 ]

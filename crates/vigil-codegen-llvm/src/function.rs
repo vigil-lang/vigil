@@ -3664,7 +3664,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 None
             }
             Builtin::Run => {
-                // a helper of the userspace simulator of the full Vigil
+                // a helper of a userspace test simulator
                 // (`HELPER_RUN`): it runs the program, named by its
                 // id, on the packet bytes at the address given
                 let target = args.first()?.value;

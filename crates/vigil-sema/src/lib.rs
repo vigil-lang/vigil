@@ -84,7 +84,7 @@ pub struct Analysis {
     pub stages: ArenaMap<FnId, Vec<StmtId>>,
     pub bodies: ArenaMap<FnId, InferenceResult>,
     /// the functions that use `run`, `set_time`, or `count` and `last` of
-    /// events, directly or not. Only the simulator of the full Vigil runs them
+    /// events, directly or not. They are tests, and nothing compiles them
     pub runs_programs: HashSet<FnId>,
 }
 
@@ -1010,7 +1010,7 @@ fn check_contract_purity(
 
 /// the functions that use `run`, `set_time`, or `count` and `last` of events,
 /// directly or not. A use reached from a program is an error, because these
-/// drive the simulator of the full Vigil and only tests may use them.
+/// are for tests only.
 fn check_test_only(
     package: &Package,
     bodies: &ArenaMap<FnId, InferenceResult>,
@@ -1073,7 +1073,7 @@ fn check_test_only(
                 Diagnostic::error(format!("`{name}` is for tests"))
                     .with_code(codes::TEST_ONLY)
                     .with_primary(span, label)
-                    .with_note("`run`, `set_time`, and `count` and `last` of events drive the simulator of `vigil test`: `@test` and `@property` functions, and the functions they call, use them"),
+                    .with_note("`run`, `set_time`, and `count` and `last` of events are for tests: only `@test` and `@property` functions, and the functions they call, may use them"),
             );
         }
     }

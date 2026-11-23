@@ -1,5 +1,5 @@
-//! this module links a program for a formal model of eBPF. The full Vigil
-//! runs programs against such a model (not in this repository), and
+//! this module links a program for a formal model of eBPF, the one of
+//! the Lean formalization (kept apart from the compiler), and
 //! [`model_input`] gives its input as JSON: the linked code ([`link`]), the
 //! map sizes ([`maps`]), the context ([`context`]) and the prototypes of the
 //! helpers called. [`line_of`] maps a linked instruction back to a source

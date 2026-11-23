@@ -1,7 +1,7 @@
-//! this is the `vigil` command, the simplified distribution: `check`,
-//! `build` (LLVM IR, an object through clang, or the certified backend),
-//! `core`, `simulate`, `update`, `fmt` and `parse`. Loading, tests,
-//! verification and the language server are in the full Vigil.
+//! this is the `vigil` command: `check`, `build` (LLVM IR, an object
+//! through clang, or the certified backend), `core`, `simulate`, `update`,
+//! `fmt` and `parse`. Loading programs into the kernel is left to bpftool,
+//! libbpf or aya.
 //!
 //! The pipeline is in `vigil_driver`, here we only do the file system and
 //! the terminal: the project (`project`), its libraries (`deps`), the BTF,

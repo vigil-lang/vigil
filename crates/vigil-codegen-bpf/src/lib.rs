@@ -1,7 +1,7 @@
 //! this crate compiles Vigil Core to eBPF instructions, without LLVM. The
 //! entry point is [`compile_for`], and [`elf`] wraps the result in an object.
 //!
-//! It is the compiler of the Lean formalization of the full Vigil,
+//! It is the compiler of the Lean formalization of Vigil,
 //! instruction for instruction: both give the same bytes, which the model
 //! verifier checks. A change here and not in Lean breaks that, so the
 //! comments give the Lean names.

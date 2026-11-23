@@ -3,8 +3,8 @@
 //!
 //! `cargo run -p vigil-codegen-bpf --example compile_json FILE [kernel]`
 //!
-//! the output has the format of the Lean compiler of the full Vigil, to
-//! compare the two byte for byte
+//! the output has the format of the compiler of the Lean formalization,
+//! to compare the two byte for byte
 
 fn main() {
     let path = std::env::args().nth(1).expect("a JSON file");

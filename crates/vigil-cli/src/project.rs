@@ -122,8 +122,7 @@ fn project(
 
 /// the files that [`load`] would read (manifest and sources), sorted, but
 /// without reading them or reporting errors. A lone `.vg` file is the only
-/// file. The name comes from `vigil check --watch` in the full Vigil, here
-/// `vigil fmt` uses it.
+/// file. `vigil fmt` uses it.
 pub fn watched_files(path: &Path) -> Vec<PathBuf> {
     let root = if path.is_dir() {
         Some(path.to_path_buf())

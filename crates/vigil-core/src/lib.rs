@@ -1,5 +1,5 @@
 //! this crate defines Vigil Core, the subset of Vigil that the Lean
-//! formalization of the full Vigil works on: XDP programs over scalars,
+//! formalization of Vigil works on: XDP programs over scalars,
 //! local arrays, bounded loops and the packet bytes. The types serialize to
 //! the same JSON that Lean derives (the *Vigil Core JSON*).
 //!

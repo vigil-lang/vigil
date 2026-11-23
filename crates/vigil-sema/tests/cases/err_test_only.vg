@@ -1,4 +1,4 @@
-# `run` and `set_time` drive the simulator of `vigil test`: tests use them,
+# `run` and `set_time` are for tests: tests use them,
 # programs do not. `run` runs an XDP or TC program on a packet of
 # `std.testing`.
 from std.net import XdpContext, XdpAction

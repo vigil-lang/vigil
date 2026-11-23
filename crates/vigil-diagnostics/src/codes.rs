@@ -1,7 +1,7 @@
 //! this module defines every diagnostic code, so that a number is never
 //! used twice. `E` is an error, `W` a warning, and the hundreds give the
-//! phase. Codes of the full Vigil stay here even when unused, to keep their
-//! numbers taken.
+//! phase. Codes that nothing emits stay here, to keep their numbers
+//! reserved.
 
 // project and manifest (`vigil.toml`)
 pub const INVALID_MANIFEST: &str = "E0001";
