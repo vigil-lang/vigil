@@ -1,0 +1,98 @@
+{
+  "name": "vigil",
+  "displayName": "Vigil",
+  "description": "Vigil, a language for eBPF: highlighting and the Vigil language server (diagnostics, completion, hover, go to definition, formatting)",
+  "version": "0.1.2",
+  "publisher": "vigil-lang",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vigil-lang/vigil"
+  },
+  "homepage": "https://vigil-lang.github.io",
+  "engines": {
+    "vscode": "^1.91.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "keywords": [
+    "vigil",
+    "ebpf",
+    "bpf",
+    "xdp",
+    "lsp"
+  ],
+  "main": "./extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "vigil",
+        "aliases": [
+          "Vigil",
+          "vigil"
+        ],
+        "extensions": [
+          ".vg"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "vigil",
+        "scopeName": "source.vigil",
+        "path": "./syntaxes/vigil.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Vigil",
+      "properties": {
+        "vigil.server.path": {
+          "type": "string",
+          "default": "vigil",
+          "markdownDescription": "The `vigil` command that runs the language server (`vigil lsp`): a name on the `PATH` or a full path."
+        },
+        "vigil.trace.server": {
+          "type": "string",
+          "enum": [
+            "off",
+            "messages",
+            "verbose"
+          ],
+          "default": "off",
+          "description": "Log the messages between VS Code and the language server, in the Vigil output channel."
+        },
+        "vigil.kernel": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "A kernel to check for instead of the ones in `vigil.toml`, as `linux-5.15`; empty for the manifest's."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "vigil.restartServer",
+        "title": "Vigil: Restart the language server"
+      },
+      {
+        "command": "vigil.buildCurrent",
+        "title": "Vigil: Build and measure the programs"
+      },
+      {
+        "command": "vigil.showIrCurrent",
+        "title": "Vigil: Show the LLVM IR"
+      }
+    ]
+  },
+  "scripts": {
+    "package": "vsce package --skip-license --out vigil.vsix"
+  },
+  "dependencies": {
+    "vscode-languageclient": "^12.0.0"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^4.1.1"
+  }
+}

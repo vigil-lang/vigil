@@ -1,0 +1,14 @@
+from std.net import XdpContext, XdpAction
+
+map counts: Hash[u32, u64](max_entries=64)
+
+@xdp
+def prog(ctx: XdpContext) -> XdpAction:
+    match counts.get(1):
+        case Some(n):
+            n += 1
+        case None:
+            pass
+    if ctx.len() > 100:
+        return XdpAction.DROP
+    return XdpAction.PASS

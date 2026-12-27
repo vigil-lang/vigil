@@ -85,6 +85,7 @@ vigil core     [PATH] [--program P] [--json]     # an XDP/TC program as Vigil Co
 vigil simulate PATH --packet HEX [--program P]   # run Vigil Core on a packet, no kernel
 vigil update   [PATH]                            # resolve the git dependencies again
 vigil fmt      [PATHS] [--check | --diff]
+vigil lsp                                        # the language server, for editors
 vigil parse    FILE [--tree [--trivia]]
 ```
 
@@ -155,6 +156,16 @@ for instruction, the code of the formalized compiler. Vigil Core covers:
 subset. `vigil simulate` runs the certified code on a packet in an eBPF
 interpreter, with no kernel and no root.
 
+## Editors
+
+`vigil lsp` is the language server: the diagnostics of `vigil check` as you
+type, hover, go to definition, references, completion, signature help, the
+outline, semantic highlighting, inferred types as inlay hints, formatting,
+renaming of locals, and code lenses with the measures of each program
+(instructions, stack, the work of the verifier) after a build on save. `editors/` has the integrations with VS Code,
+Neovim 0.11+ and Emacs 29+, which the install scripts install for the
+editors they find; see [editors/README.md](editors/README.md).
+
 ## Repository layout
 
 | Crate                |                                                                                                                 |
@@ -168,7 +179,9 @@ interpreter, with no kernel and no root.
 | `vigil-diagnostics`  | source maps, spans, diagnostics and their codes                                                                 |
 | `vigil-target`       | kernel profiles, verifier limits, `vigil.toml`                                                                  |
 | `vigil-btf`          | the BTF reader, for `from kernel import ...`                                                                    |
-| `vigil-cli`          | the `vigil` command, projects and dependencies                                                                  |
+| `vigil-project`      | finding and loading a project: manifest, sources, dependencies, BTF; shared by the CLI and the language server  |
+| `vigil-lsp`          | the language server, `vigil lsp`                                                                                |
+| `vigil-cli`          | the `vigil` command                                                                                             |
 | `vigil-wasm`         | the compiler for the browser (`wasm-bindgen`)                                                                   |
 
 | File            |                                                                       |
@@ -176,6 +189,7 @@ interpreter, with no kernel and no root.
 | `std.ref`       | the branch or tag of `vigil-lang/std` that CI and releases build with |
 | `build-wasm.sh` | builds `vigil-wasm` into `../page/pkg/`                               |
 | `examples/`     | example programs, checked and built by the tests                      |
+| `editors/`      | the integrations with VS Code, Neovim and Emacs, and their tests      |
 
 ## Development
 
@@ -214,19 +228,25 @@ It reports `from kernel import ...` as an error.
 
 `.github/workflows/ci.yml` runs the tests on Linux and Windows on every push
 and pull request, with `vigil-lang/std` checked out in `../std` at the ref
-named in `std.ref`.
+named in `std.ref`, and the editor integrations in Neovim, Emacs and VS Code
+against the language server.
 
 On a tag `v*`, `release.yml` builds `vigil` for Linux (musl), macOS and
 Windows, on x86_64 and aarch64. It publishes each build with its `.sha256`:
 `vigil-<target>.tar.gz`, or `vigil-<target>.zip` with `vigil.exe` for
 Windows, which the install scripts download. A target that fails does not
 hold back the others: the release is published without it, and running the
-failed jobs again adds it.
+failed jobs again adds it. The same release has the editor integrations:
+`vigil.vsix` (the VS Code extension) and `vigil-editors.tar.gz` (the Neovim
+package and `vigil-mode.el`). With the secrets `VSCE_PAT` and `OVSX_PAT`, the
+extension is also published on the Visual Studio Marketplace and Open VSX.
 
 For a release:
 
 1. Tag `vigil-lang/std` and name that tag in `std.ref`.
-2. Tag the compiler with the `version` of `Cargo.toml` (`v0.1.0`).
+2. Tag the compiler with the `version` of `Cargo.toml` (`v0.1.0`), after
+   setting the same version in `editors/vscode/package.json` and
+   `editors/emacs/vigil-mode.el` (a test checks it).
 
 If the repository has a `PAGES_TOKEN` secret, a release also rebuilds the
 website with the new compiler.

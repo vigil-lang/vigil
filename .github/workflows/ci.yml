@@ -57,3 +57,39 @@ jobs:
           workspaces: compiler
       - working-directory: compiler
         run: cargo test --workspace --locked --no-fail-fast
+
+  # the editor integrations of `editors/` against the language server: the
+  # Neovim package, vigil-mode with Eglot, and the VS Code extension in VS
+  # Code under a virtual display
+  editors:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: compiler
+      - name: Check out the standard library
+        run: git clone --depth 1 --branch "$(cat compiler/std.ref)" "$STD_REPO" std
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: compiler
+      - working-directory: compiler
+        run: cargo build --locked -p vigil-cli
+      # the Neovim of Ubuntu is older than 0.11, which `vim.lsp.enable` needs
+      - name: Install Neovim and Emacs
+        run: |
+          curl -fsSL https://github.com/neovim/neovim/releases/latest/download/nvim-linux-x86_64.tar.gz | tar -xz -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/nvim-linux-x86_64/bin" >> "$GITHUB_PATH"
+          sudo apt-get update && sudo apt-get install -y emacs-nox xvfb
+      - name: Neovim and Emacs
+        working-directory: compiler
+        run: sh editors/tests/run.sh target/debug/vigil
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: VS Code
+        working-directory: compiler
+        run: |
+          (cd editors/vscode && npm ci)
+          curl -fsSL https://update.code.visualstudio.com/latest/linux-x64/stable | tar -xz -C "$RUNNER_TEMP"
+          VSCODE_BIN="$RUNNER_TEMP/VSCode-linux-x64/code" sh editors/tests/vscode.sh target/debug/vigil

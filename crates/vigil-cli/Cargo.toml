@@ -2,7 +2,7 @@
 name = "vigil-cli"
 version.workspace = true
 edition.workspace = true
-description = "The `vigil` command: check, build, core, fmt and parse"
+description = "The `vigil` command: check, build, core, fmt, lsp and parse"
 
 [[bin]]
 name = "vigil"
@@ -17,6 +17,8 @@ vigil-sema.workspace = true
 vigil-syntax.workspace = true
 vigil-target.workspace = true
 vigil-core.workspace = true
+vigil-project.workspace = true
+vigil-lsp.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 serde.workspace = true

@@ -16,6 +16,8 @@ vigil-sema = { path = "crates/vigil-sema" }
 vigil-syntax = { path = "crates/vigil-syntax" }
 vigil-target = { path = "crates/vigil-target" }
 vigil-driver = { path = "crates/vigil-driver" }
+vigil-project = { path = "crates/vigil-project" }
+vigil-lsp = { path = "crates/vigil-lsp" }
 
 ariadne = "0.6"
 clap = { version = "4.6", features = ["derive"] }

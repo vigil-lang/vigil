@@ -1,0 +1,16 @@
+from std.net import XdpContext, XdpAction
+
+struct Point:
+    x: u32
+    y: u32
+
+def add(a: u32, b: u32) -> u32:
+    return a + b
+
+@xdp
+def prog(ctx: XdpContext) -> XdpAction:
+    p = Point(1, 2)
+    total = add(p.x, p.y)
+    if total > True:
+        return XdpAction.DROP
+    return XdpAction.PASS

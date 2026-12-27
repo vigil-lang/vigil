@@ -301,6 +301,14 @@ impl SyntaxKind {
         (AND_KW as u16..=TYPE_KW as u16).contains(&(self as u16))
     }
 
+    /// the text of every keyword, contextual or not, in the order of their
+    /// kinds. Editors use it for completion and highlighting.
+    pub fn keywords() -> impl Iterator<Item = &'static str> {
+        (AND_KW as u16..=TYPE_KW as u16).filter_map(|raw| {
+            <VigilLanguage as rowan::Language>::kind_from_raw(rowan::SyntaxKind(raw)).text()
+        })
+    }
+
     /// is it a token kind, not a node kind?
     pub fn is_token(self) -> bool {
         (self as u16) <= ERROR_TOKEN as u16

@@ -5,6 +5,12 @@
 # `vigil`) or, for Windows, `vigil-<target>.zip` (with `vigil.exe`), each
 # with a `.sha256` beside it.
 #
+# The editor integrations of `editors/` go in the same release, for the
+# install scripts too: `vigil.vsix` (the VS Code extension) and
+# `vigil-editors.tar.gz` (the Neovim package `nvim/` and `vigil-mode.el`).
+# With the secrets `VSCE_PAT` and `OVSX_PAT`, the extension is also published
+# on the Visual Studio Marketplace and on Open VSX.
+#
 # The standard library built in is the one of `std.ref`: for a release, a
 # tag of `vigil-lang/std` rather than `main`, so that the release can be built
 # again.  Once published, the website is rebuilt with the new compiler if
@@ -94,12 +100,44 @@ jobs:
             compiler/vigil-${{ matrix.target }}.tar.gz*
             compiler/vigil-${{ matrix.target }}.zip*
 
+  editors:
+    runs-on: ubuntu-24.04
+    env:
+      VSCE_PAT: ${{ secrets.VSCE_PAT }}
+      OVSX_PAT: ${{ secrets.OVSX_PAT }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Package
+        run: |
+          cd editors/vscode
+          npm ci
+          npx vsce package --skip-license --out ../../vigil.vsix
+          cd ..
+          tar -czf ../vigil-editors.tar.gz nvim emacs/vigil-mode.el
+          cd ..
+          for f in vigil.vsix vigil-editors.tar.gz; do sha256sum "$f" > "$f.sha256"; done
+      - name: Publish on the Marketplace
+        if: env.VSCE_PAT != ''
+        run: cd editors/vscode && npx vsce publish --skip-license --packagePath ../../vigil.vsix
+      - name: Publish on Open VSX
+        if: env.OVSX_PAT != ''
+        run: npx --yes ovsx publish vigil.vsix --pat "$OVSX_PAT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vigil-editors
+          path: |
+            vigil.vsix*
+            vigil-editors.tar.gz*
+
   # publishing what was built, even when a target failed (a runner that
   # never came, as happens with the macOS ones): the release then lacks that
   # target and the run is marked failed. Running the failed jobs again
   # builds it and adds it to the same release
   release:
-    needs: build
+    needs: [build, editors]
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     permissions:
@@ -127,7 +165,7 @@ jobs:
           GH_TOKEN: ${{ env.PAGES_TOKEN }}
         run: gh workflow run pages.yml --repo "$PAGES_REPO"
       - name: Report the missing targets
-        if: needs.build.result != 'success'
+        if: needs.build.result != 'success' || needs.editors.result != 'success'
         run: |
           echo "::error::some targets were not built; run the failed jobs again to add them to the release"
           exit 1

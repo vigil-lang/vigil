@@ -195,16 +195,43 @@ impl ProgramInfo {
     }
 }
 
+/// the decorators a program may use, by what they apply to. Editors offer
+/// them after `@`, and the error for an unknown decorator lists them.
+pub const USER_DECORATORS: &[(&str, &[&str])] = &[
+    (
+        "programs",
+        &[
+            "kprobe",
+            "kretprobe",
+            "tracepoint",
+            "uprobe",
+            "uretprobe",
+            "lsm",
+            "xdp",
+            "tc",
+            "tail",
+        ],
+    ),
+    ("tests", &["test"]),
+    ("contracts", &["requires", "ensures"]),
+    ("methods", &["mut"]),
+    ("loops", &["unroll", "no_unroll", "bounded", "invariant"]),
+    ("structs", &["network_order"]),
+];
+
 /// the error for an unknown decorator, listing the known ones
 pub(crate) fn unknown_decorator(decorator: &Decorator) -> Diagnostic {
+    let known: Vec<String> = USER_DECORATORS
+        .iter()
+        .map(|(what, names)| {
+            let names: Vec<String> = names.iter().map(|n| format!("@{n}")).collect();
+            format!("{what}: {}", names.join(", "))
+        })
+        .collect();
     Diagnostic::error(format!("unknown decorator `@{}`", decorator.name))
         .with_code(codes::BAD_DECORATOR)
         .with_primary(decorator.span, "not a Vigil decorator")
-        .with_note(
-            "programs: @kprobe, @kretprobe, @tracepoint, @uprobe, @uretprobe, @lsm, @xdp, @tc, \
-             @tail; tests: @test; contracts: @requires, @ensures; methods: @mut; loops: \
-             @unroll, @no_unroll, @bounded, @invariant; structs: @network_order",
-        )
+        .with_note(known.join("; "))
 }
 
 /// the error for a decorator reserved to the standard library

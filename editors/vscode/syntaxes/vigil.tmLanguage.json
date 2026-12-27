@@ -1,0 +1,173 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Vigil",
+  "scopeName": "source.vigil",
+  "fileTypes": ["vg"],
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#decorator" },
+    { "include": "#definition" },
+    { "include": "#string" },
+    { "include": "#number" },
+    { "include": "#keyword" },
+    { "include": "#contextual" },
+    { "include": "#constant" },
+    { "include": "#type" },
+    { "include": "#builtin" },
+    { "include": "#operator" }
+  ],
+  "repository": {
+    "comment": {
+      "match": "#.*$",
+      "name": "comment.line.number-sign.vigil"
+    },
+    "decorator": {
+      "match": "^\\s*(@)\\s*([A-Za-z_][A-Za-z0-9_]*)",
+      "captures": {
+        "1": { "name": "punctuation.definition.decorator.vigil" },
+        "2": { "name": "entity.name.function.decorator.vigil" }
+      }
+    },
+    "definition": {
+      "patterns": [
+        {
+          "match": "\\b(def)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.function.vigil" },
+            "2": { "name": "entity.name.function.vigil" }
+          }
+        },
+        {
+          "match": "\\b(struct|enum|protocol)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "storage.type.class.vigil" },
+            "2": { "name": "entity.name.type.vigil" }
+          }
+        },
+        {
+          "match": "^\\s*(map|event)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*:",
+          "captures": {
+            "1": { "name": "storage.type.vigil" },
+            "2": { "name": "variable.other.constant.vigil" }
+          }
+        },
+        {
+          "match": "^\\s*(type)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(?=[\\[=])",
+          "captures": {
+            "1": { "name": "storage.type.vigil" },
+            "2": { "name": "entity.name.type.vigil" }
+          }
+        }
+      ]
+    },
+    "string": {
+      "patterns": [
+        {
+          "begin": "(f)(\")",
+          "beginCaptures": {
+            "1": { "name": "storage.type.string.vigil" },
+            "2": { "name": "punctuation.definition.string.begin.vigil" }
+          },
+          "end": "\"|$",
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.vigil" } },
+          "name": "string.interpolated.vigil",
+          "patterns": [{ "include": "#escape" }, { "include": "#interpolation" }]
+        },
+        {
+          "begin": "(f)(')",
+          "beginCaptures": {
+            "1": { "name": "storage.type.string.vigil" },
+            "2": { "name": "punctuation.definition.string.begin.vigil" }
+          },
+          "end": "'|$",
+          "endCaptures": { "0": { "name": "punctuation.definition.string.end.vigil" } },
+          "name": "string.interpolated.vigil",
+          "patterns": [{ "include": "#escape" }, { "include": "#interpolation" }]
+        },
+        {
+          "begin": "\"",
+          "end": "\"|$",
+          "name": "string.quoted.double.vigil",
+          "patterns": [{ "include": "#escape" }]
+        },
+        {
+          "begin": "'",
+          "end": "'|$",
+          "name": "string.quoted.single.vigil",
+          "patterns": [{ "include": "#escape" }]
+        }
+      ]
+    },
+    "escape": {
+      "match": "\\\\(x[0-9a-fA-F]{2}|.)",
+      "name": "constant.character.escape.vigil"
+    },
+    "interpolation": {
+      "begin": "\\{",
+      "end": "\\}",
+      "name": "meta.interpolation.vigil",
+      "patterns": [{ "include": "$self" }]
+    },
+    "number": {
+      "patterns": [
+        {
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9]+)?\\b",
+          "name": "constant.numeric.float.vigil"
+        },
+        {
+          "match": "\\b(0x[0-9a-fA-F_]+|0b[01_]+|0o[0-7_]+|[0-9][0-9_]*)\\b",
+          "name": "constant.numeric.integer.vigil"
+        }
+      ]
+    },
+    "keyword": {
+      "patterns": [
+        {
+          "match": "\\b(if|elif|else|for|while|match|case|return|break|continue|pass)\\b",
+          "name": "keyword.control.vigil"
+        },
+        {
+          "match": "\\b(from|import|as)\\b",
+          "name": "keyword.control.import.vigil"
+        },
+        {
+          "match": "\\b(and|or|not|in)\\b",
+          "name": "keyword.operator.logical.vigil"
+        },
+        {
+          "match": "\\b(def|struct|enum|const|comptime)\\b",
+          "name": "storage.type.vigil"
+        }
+      ]
+    },
+    "contextual": {
+      "match": "^\\s*(protocol|map|event|type)\\b(?=\\s+[A-Za-z_])",
+      "name": "storage.type.vigil"
+    },
+    "constant": {
+      "match": "\\b(True|False|None)\\b",
+      "name": "constant.language.vigil"
+    },
+    "type": {
+      "match": "\\b(u8|u16|u32|u64|usize|i8|i16|i32|i64|bool|f64|bytes|Option)\\b",
+      "name": "support.type.vigil"
+    },
+    "builtin": {
+      "match": "\\b(Some|range|print|min|max|len|stage)\\b(?=\\s*\\()",
+      "name": "support.function.builtin.vigil"
+    },
+    "operator": {
+      "patterns": [
+        { "match": "->", "name": "punctuation.separator.annotation.result.vigil" },
+        {
+          "match": "<<=|>>=|//=|\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=",
+          "name": "keyword.operator.assignment.augmented.vigil"
+        },
+        { "match": "==|!=|<=|>=|<|>", "name": "keyword.operator.comparison.vigil" },
+        { "match": "<<|>>|//|[-+*/%&|^~]", "name": "keyword.operator.arithmetic.vigil" },
+        { "match": "\\?", "name": "keyword.operator.question.vigil" },
+        { "match": "=", "name": "keyword.operator.assignment.vigil" }
+      ]
+    }
+  }
+}

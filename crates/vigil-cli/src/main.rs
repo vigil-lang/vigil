@@ -9,9 +9,7 @@
 //! errors and `report` prints them at the end. `fmt` reports file by file,
 //! so one bad file does not stop the others.
 
-mod deps;
 mod diff;
-mod project;
 
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -23,7 +21,7 @@ use vigil_codegen_llvm::clang::Clang;
 use vigil_diagnostics::{Diagnostic, Diagnostics, Renderer, SourceMap, codes};
 use vigil_sema::Analysis;
 
-use crate::project::Project;
+use vigil_project::{Project, analysis, build, project};
 
 // the text of `vigil --version`
 const VERSION: &str = concat!(
@@ -133,6 +131,14 @@ enum Command {
         /// Show how the files would change, without changing them.
         #[arg(long, conflicts_with = "check")]
         diff: bool,
+    },
+    /// Run the language server, for editors: the Language Server Protocol
+    /// on stdin and stdout.
+    Lsp {
+        /// Accepted for clients that pass it (VS Code does); stdio is the
+        /// only transport.
+        #[arg(long, hide = true)]
+        stdio: bool,
     },
     /// Parse a `.vg` file and print it in canonical form (debugging aid).
     Parse {
@@ -255,6 +261,15 @@ fn main() -> ExitCode {
             }
         }
         Command::Fmt { paths, check, diff } => return format_files(paths, *check, *diff),
+        Command::Lsp { .. } => {
+            return match vigil_lsp::run() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(message) => {
+                    eprintln!("vigil lsp: {message}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Command::Parse { file, tree, trivia } => {
             if let Some(parse) = parse_file(file, &mut sources, &mut diags) {
                 if *tree {
@@ -277,63 +292,16 @@ fn analyze(
     diags: &mut Diagnostics,
 ) -> Option<(Project, Analysis)> {
     let project = project::load(path, false, sources, diags)?;
-    // we read the BTF only if the text mentions `kernel`. A mention in a
-    // comment reads it for nothing, but no import is missed
-    let imports_kernel = project
-        .files
-        .iter()
-        .any(|(file, _)| sources.get(*file).text().contains("kernel"));
-    let btf = if imports_kernel {
-        load_btf(&project, diags)
+    let btf = if analysis::imports_kernel(&project, sources) {
+        analysis::load_btf(&project, diags)
     } else {
         None
     };
-    // the standard library goes after the project files, so their
-    // diagnostics come first
-    let std = match &project.libraries.std {
-        Some(std) => std.clone(),
-        None => vigil_driver::embedded_std(sources),
-    };
-    let modules: Vec<_> = project
-        .files
-        .iter()
-        .chain(&project.libraries.modules)
-        .cloned()
-        .collect();
-    let analysis = vigil_driver::analyze(&modules, &std, &project.profile, btf, sources, diags)?;
+    let analysis = analysis::analyze(&project, btf, sources, diags)?;
     if diags.has_errors() {
         return None;
     }
     Some((project, analysis))
-}
-
-/// loading the BTF of the manifest, or else of the running kernel. Only
-/// the first must exist, the running one may be missing (in a container,
-/// on another OS).
-fn load_btf(project: &Project, diags: &mut Diagnostics) -> Option<std::sync::Arc<vigil_btf::Btf>> {
-    let path = project
-        .btf
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(vigil_btf::VMLINUX));
-    // here we read the file ourselves because the note gives only the reason,
-    // the message already names the file
-    let btf = std::fs::read(&path)
-        .map_err(|e| e.to_string())
-        .and_then(|bytes| vigil_btf::Btf::parse(&bytes).map_err(|e| e.to_string()));
-    match btf {
-        Ok(btf) => Some(std::sync::Arc::new(btf)),
-        Err(reason) if project.btf.is_some() => {
-            diags.push(
-                Diagnostic::error(format!("could not read the BTF `{}`", path.display()))
-                    .with_code(codes::IO_ERROR)
-                    .with_note(reason),
-            );
-            None
-        }
-        // without BTF an import from `kernel` fails at the import, which is
-        // a better error than a missing file
-        Err(_) => None,
-    }
 }
 
 /// a project compiled by either backend, ready to be written
@@ -347,52 +315,6 @@ struct Compiled {
     /// the code of each program, in the order of `programs`, empty for
     /// `--emit ir`
     code: Vec<Vec<u8>>,
-}
-
-/// building the object of a package with clang, with the errors of the
-/// generator or of clang in `diags`
-fn build_object(
-    analysis: &Analysis,
-    sources: &SourceMap,
-    options: vigil_codegen_llvm::Options,
-    clang: &Clang,
-    diags: &mut Diagnostics,
-) -> Option<vigil_codegen_llvm::Built> {
-    match vigil_codegen_llvm::build(analysis, sources, options, clang) {
-        Ok(built) => Some(built),
-        Err(vigil_codegen_llvm::BuildError::Diagnostics(errors)) => {
-            diags.extend(errors);
-            None
-        }
-        Err(vigil_codegen_llvm::BuildError::Clang(err)) => {
-            diags.push(
-                Diagnostic::error("clang could not compile the generated code")
-                    .with_code(codes::TOOLCHAIN)
-                    .with_note(err)
-                    .with_note(format!(
-                        "unless the program exceeds a limit of eBPF (its stack or its size), \
-                         this is a bug in Vigil: please report it at {} with the program and this output",
-                        vigil_diagnostics::ISSUES
-                    )),
-            );
-            None
-        }
-        Err(vigil_codegen_llvm::BuildError::ClangTimeout(seconds)) => {
-            diags.push(
-                Diagnostic::error(format!("clang did not finish within {seconds} s"))
-                    .with_code(codes::TOOLCHAIN)
-                    .with_note(
-                        "this usually comes from a very large function: a long `@unroll` loop, \
-                         or large locals",
-                    )
-                    .with_help(
-                        "make the program smaller, or give clang more time with \
-                         `VIGIL_CLANG_TIMEOUT=<seconds>` (0 for no limit)",
-                    ),
-            );
-            None
-        }
-    }
 }
 
 /// compiling a project through LLVM: to IR for `--emit ir` (the IR of
@@ -413,7 +335,7 @@ fn compile(
         // scratch. Without clang we give the first pass, because the stack
         // is measured on the object
         if let Ok(clang) = Clang::discover() {
-            let built = build_object(&analysis, sources, options, &clang, diags)?;
+            let built = build::build_object(&analysis, sources, options, &clang, diags)?;
             return Some(Compiled {
                 project,
                 programs: built.output.programs,
@@ -439,103 +361,20 @@ fn compile(
     let clang = match Clang::discover() {
         Ok(clang) => clang,
         Err(err) => {
-            diags.push(
-                Diagnostic::error("clang is needed to build eBPF objects")
-                    .with_code(codes::TOOLCHAIN)
-                    .with_note(err)
-                    .with_help(format!(
-                        "install clang {} or newer with the BPF target, or point `VIGIL_CLANG` to it; \
-                         `--emit ir` and `--certified` do not need it",
-                        vigil_codegen_llvm::clang::MIN_VERSION
-                    )),
-            );
+            diags.push(build::missing_clang(err));
             return None;
         }
     };
-    let built = build_object(&analysis, sources, options, &clang, diags)?;
-    // checking length, stack and calls against the kernel limits here, so
-    // the error points to the program and not to the verifier. We check the
-    // length of the program, not the instructions the verifier processes
-    // (1 million at most), which are only known when loading.
-
-    let limits = project.profile.limits();
-    let mut code = Vec::new();
-    for program in &built.output.programs {
-        let section = program.info.section();
-        let insns = vigil_codegen_llvm::program_code(&built.object, &section, &program.name)
-            .unwrap_or_default();
-        let stats = vigil_codegen_llvm::disasm::stats(&insns);
-        if stats.insns > limits.max_insns as usize {
-            diags.push(
-                Diagnostic::error(format!(
-                    "`{}` has {} instructions; the kernel loads programs of at most {} instructions",
-                    program.name, stats.insns, limits.max_insns
-                ))
-                .with_code(codes::CODEGEN_LIMIT)
-                .with_primary(
-                    program.span,
-                    format!("{} instructions, at most {}", stats.insns, limits.max_insns),
-                )
-                .with_help("split the program with `stage()`, or unroll fewer loops"),
-            );
-        }
-        let frames = vigil_codegen_llvm::frames(&built.object, &section, &program.name);
-        if frames.stack > limits.stack_bytes as usize {
-            diags.push(
-                Diagnostic::error(format!("`{}` uses too much stack", program.name))
-                    .with_code(codes::CODEGEN_LIMIT)
-                    .with_primary(
-                        program.span,
-                        format!("{} bytes, at most {}", frames.stack, limits.stack_bytes),
-                    )
-                    .with_note(
-                        "the stack of the program and of the loop callbacks it calls add up, \
-                         each frame rounded up to 32 bytes",
-                    ),
-            );
-        }
-        if frames.depth > limits.max_call_depth as usize {
-            diags.push(
-                Diagnostic::error(format!("`{}` nests calls too deeply", program.name))
-                    .with_code(codes::CODEGEN_LIMIT)
-                    .with_primary(
-                        program.span,
-                        format!(
-                            "{} frames in a chain of calls, at most {}",
-                            frames.depth, limits.max_call_depth
-                        ),
-                    )
-                    .with_note("each loop run by `bpf_loop` is a callback with its own frame")
-                    .with_help("nest fewer long loops, or mark inner loops `@unroll`"),
-            );
-        }
-        code.push(insns);
-    }
-    // the stages of a program split by `stage()` are a chain of tail calls,
-    // one before each later stage. Tail calls through the user's own
-    // `ProgArray` maps are chosen at run time, so we cannot count them here.
-    for (program, tail_calls) in vigil_codegen_llvm::stage_chains(&built.output.programs) {
-        if tail_calls > limits.max_tail_calls {
-            diags.push(
-                Diagnostic::error(format!(
-                    "`{}` has {} stages, {tail_calls} tail calls; the kernel follows at most {}",
-                    program.name,
-                    tail_calls + 1,
-                    limits.max_tail_calls
-                ))
-                .with_code(codes::CODEGEN_LIMIT)
-                .with_primary(program.span, format!("{} stages", tail_calls + 1)),
-            );
-        }
-    }
+    let checked = build::build_checked(&project, &analysis, sources, options, &clang, diags)?;
     if diags.has_errors() {
         return None;
     }
+    let code = checked.stats.into_iter().map(|s| s.code).collect();
     Some(Compiled {
         project,
-        programs: built.output.programs,
-        ir: built.output.ir,
-        object: built.object,
+        programs: checked.built.output.programs,
+        ir: checked.built.output.ir,
+        object: checked.built.object,
         code,
     })
 }

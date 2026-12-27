@@ -7,8 +7,9 @@
 use vigil_diagnostics::{FileId, Span};
 
 use crate::Analysis;
-use crate::hir::{Expr, ExprId, FnId, Item};
+use crate::hir::{Expr, ExprId, FnId, Ident, Item};
 use crate::infer::Res;
+use crate::resolve::{Def, NsId};
 use crate::ty::TyKind;
 
 /// an expression of a function body, with its span
@@ -97,8 +98,9 @@ pub fn hover(analysis: &Analysis, file: FileId, offset: usize) -> Option<(Span, 
             analysis.package.consts[*c].name.text,
             ty.clone().unwrap_or_default()
         ),
-        (Some(Res::Map(m) | Res::MapMethod(m, _)), _) => {
-            format!("map {}", analysis.package.maps[*m].name.text)
+        (Some(Res::Map(m)), _) => map_signature(analysis, *m),
+        (Some(Res::MapMethod(m, _)), _) => {
+            ty.clone().unwrap_or_else(|| map_signature(analysis, *m))
         }
         (_, Expr::Field { name, .. }) => {
             format!("{}: {}", name.text, ty.clone().unwrap_or_default())
@@ -108,11 +110,205 @@ pub fn hover(analysis: &Analysis, file: FileId, offset: usize) -> Option<(Span, 
     Some((at.span, text))
 }
 
+/// a map as declared, with what the checker found: `map counts:
+/// Hash[u32, u64](max_entries=1024)`, `event opens: RingBuf[Event](size=4096)`
+fn map_signature(analysis: &Analysis, map: crate::hir::MapId) -> String {
+    let data = &analysis.package.maps[map];
+    let Some(info) = analysis.maps.get(map) else {
+        return format!("map {}", data.name.text);
+    };
+    let key = type_name(analysis, info.key);
+    let value = type_name(analysis, info.value);
+    let kind = info.kind.name();
+    if data.is_event {
+        format!(
+            "event {}: {kind}[{value}](size={})",
+            data.name.text, info.max_entries
+        )
+    } else if kind.contains("Array") && kind != "ProgArray" {
+        format!(
+            "map {}: {kind}[{value}, {}]",
+            data.name.text, info.max_entries
+        )
+    } else {
+        format!(
+            "map {}: {kind}[{key}, {value}](max_entries={})",
+            data.name.text, info.max_entries
+        )
+    }
+}
+
 /// go to definition: the span of the name in the definition of what the
 /// expression at `offset` names
 pub fn definition(analysis: &Analysis, file: FileId, offset: usize) -> Option<Span> {
-    let at = expr_at(analysis, file, offset)?;
-    definition_of(analysis, at.function, at.expr)
+    if let Some(at) = expr_at(analysis, file, offset) {
+        if let Some(span) = definition_of(analysis, at.function, at.expr) {
+            return Some(span);
+        }
+        // a name that is not a value, as the enum of `XdpAction.DROP` or the
+        // struct of `Point.origin()`: the item of that name in the module
+        let data = &analysis.package.fns[at.function];
+        if let Expr::Name(name) = &data.body.exprs[at.expr]
+            && let Some(Def::Item(item)) = analysis.scopes.lookup(data.module, name)
+        {
+            return Some(template_name(analysis, item));
+        }
+    }
+    written_definition(analysis, file, offset)
+}
+
+/// the name of the definition of an item, or of its template for an
+/// instance of a generic item
+fn template_name(analysis: &Analysis, item: Item) -> Span {
+    let package = &analysis.package;
+    let generic = match item {
+        Item::Fn(f) => package.fns[f].instance.as_ref().map(|i| i.generic),
+        Item::Struct(s) => package.structs[s].instance.as_ref().map(|i| i.generic),
+        Item::Enum(e) => package.enums[e].instance.as_ref().map(|i| i.generic),
+        _ => None,
+    };
+    crate::resolve::item_name(package, generic.unwrap_or(item)).span
+}
+
+/// the namespace of a module path from the root (`std.net`), if it exists
+fn namespace_of(analysis: &Analysis, segments: &[Ident]) -> Option<NsId> {
+    let mut ns = analysis.scopes.root;
+    for segment in segments {
+        ns = *analysis.scopes.namespaces[ns].children.get(&segment.text)?;
+    }
+    Some(ns)
+}
+
+/// where a definition or namespace starts: the name of an item, or the
+/// start of the file of a module
+fn def_span(analysis: &Analysis, def: Def) -> Option<Span> {
+    match def {
+        Def::Item(item) => Some(template_name(analysis, item)),
+        Def::Namespace(ns) => {
+            let module = analysis.scopes.namespaces[ns].module?;
+            Some(Span::new(analysis.package.modules[module].file, 0..0))
+        }
+        _ => None,
+    }
+}
+
+/// go to definition from a name written outside expressions: a type in an
+/// annotation, a field, a variant, an alias or a map, and the names and
+/// module paths of imports
+fn written_definition(analysis: &Analysis, file: FileId, offset: usize) -> Option<Span> {
+    let package = &analysis.package;
+    // the segments of a type path, resolved in its module
+    fn in_type(
+        analysis: &Analysis,
+        module: crate::hir::ModuleId,
+        ty: &crate::hir::TypeRef,
+        file: FileId,
+        offset: usize,
+    ) -> Option<Span> {
+        match ty {
+            crate::hir::TypeRef::Path { path, args, .. } => {
+                for (i, segment) in path.segments.iter().enumerate() {
+                    if contains(segment.span, file, offset) {
+                        let (def, used) = analysis.scopes.resolve_prefix(
+                            &analysis.package,
+                            module,
+                            &path.segments[..=i],
+                        )?;
+                        return if used == i + 1 {
+                            def_span(analysis, def)
+                        } else {
+                            None
+                        };
+                    }
+                }
+                args.iter().find_map(|arg| match arg {
+                    crate::hir::TypeArgRef::Type(t) => in_type(analysis, module, t, file, offset),
+                    crate::hir::TypeArgRef::Const(_) => None,
+                })
+            }
+            crate::hir::TypeRef::Option(inner, _) | crate::hir::TypeRef::Array(inner, ..) => {
+                in_type(analysis, module, inner, file, offset)
+            }
+            crate::hir::TypeRef::Missing => None,
+        }
+    }
+    let mut written: Vec<(crate::hir::ModuleId, &crate::hir::TypeRef)> = Vec::new();
+    for (_, d) in package.fns.iter() {
+        if d.name.span.file != file || d.instance.is_some() {
+            continue;
+        }
+        written.extend(
+            d.params
+                .iter()
+                .filter_map(|p| p.ty.as_ref())
+                .map(|t| (d.module, t)),
+        );
+        written.extend(d.ret.iter().map(|t| (d.module, t)));
+        for (_, stmt) in d.body.stmts.iter() {
+            if let crate::hir::Stmt::Assign { ty: Some(ty), .. } = stmt {
+                written.push((d.module, ty));
+            }
+        }
+    }
+    for (_, d) in package.structs.iter() {
+        if d.name.span.file == file && d.instance.is_none() {
+            written.extend(d.fields.iter().map(|f| (d.module, &f.ty)));
+        }
+    }
+    for (_, d) in package.enums.iter() {
+        if d.name.span.file == file && d.instance.is_none() {
+            for variant in &d.variants {
+                written.extend(variant.fields.iter().flatten().map(|t| (d.module, t)));
+            }
+        }
+    }
+    for (_, d) in package.aliases.iter() {
+        if d.name.span.file == file {
+            written.push((d.module, &d.ty));
+        }
+    }
+    for (_, d) in package.maps.iter() {
+        if d.name.span.file == file {
+            written.extend(d.args.iter().filter_map(|a| match a {
+                crate::hir::TypeArgRef::Type(t) => Some((d.module, t)),
+                crate::hir::TypeArgRef::Const(_) => None,
+            }));
+        }
+    }
+    if let Some(span) = written
+        .into_iter()
+        .find_map(|(module, ty)| in_type(analysis, module, ty, file, offset))
+    {
+        return Some(span);
+    }
+
+    // imports: a module path goes to its file, a name to its definition
+    for (_, module) in package.modules.iter().filter(|(_, m)| m.file == file) {
+        for import in &module.imports {
+            let (path, names): (&crate::hir::PathRef, &[(Ident, Option<Ident>)]) = match import {
+                crate::hir::Import::From { module, names } => (module, names),
+                crate::hir::Import::Module { path, .. } => (path, &[]),
+            };
+            for (i, segment) in path.segments.iter().enumerate() {
+                if contains(segment.span, file, offset) {
+                    let ns = namespace_of(analysis, &path.segments[..=i])?;
+                    return def_span(analysis, Def::Namespace(ns));
+                }
+            }
+            for (name, alias) in names {
+                if contains(name.span, file, offset)
+                    || alias
+                        .as_ref()
+                        .is_some_and(|a| contains(a.span, file, offset))
+                {
+                    let ns = namespace_of(analysis, &path.segments)?;
+                    let def = analysis.scopes.member(package, ns, &name.text)?;
+                    return def_span(analysis, def);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// where the thing named by an expression is defined. For an instance it
@@ -918,4 +1114,37 @@ pub fn tokens(analysis: &Analysis, file: FileId) -> Vec<(Span, TokenKind)> {
         out.push((span, kind));
     }
     out
+}
+
+/// the inferred types of the locals of `file`, for an editor to show after
+/// their names: every local of a checked body but the parameters, whose
+/// types are written, with its declaration span. Locals of an erroneous or
+/// unresolved type, and `_`, are left out. Instances of generic functions
+/// are skipped: their template is not checked, and each instance would
+/// repeat the same spans.
+pub fn type_hints(analysis: &Analysis, file: FileId) -> Vec<(Span, String)> {
+    let mut hints = Vec::new();
+    for (function, data) in analysis.package.fns.iter() {
+        if data.name.span.file != file || data.instance.is_some() {
+            continue;
+        }
+        let Some(body) = analysis.bodies.get(function) else {
+            continue;
+        };
+        let params: Vec<Span> = data.params.iter().map(|p| p.name.span).collect();
+        for (_, local) in body.locals.iter() {
+            if local.span.file != file
+                || local.name == "_"
+                || params.contains(&local.span)
+                || analysis.types.is_error(local.ty)
+                || matches!(analysis.types.kind(local.ty), TyKind::Var(_))
+            {
+                continue;
+            }
+            hints.push((local.span, type_name(analysis, local.ty)));
+        }
+    }
+    hints.sort_by_key(|(span, _)| span.range().start);
+    hints.dedup_by_key(|(span, _)| *span);
+    hints
 }
