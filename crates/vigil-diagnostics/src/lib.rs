@@ -1,7 +1,4 @@
-//! this crate defines source files, spans and diagnostics, shared by
-//! every phase of the compiler. A phase collects [`Diagnostic`]s in
-//! [`Diagnostics`], the text lives in a [`SourceMap`] and a [`Renderer`]
-//! prints the reports.
+//! Source files, spans and diagnostics, shared by every phase of the compiler.
 
 pub mod codes;
 mod diagnostic;
@@ -10,14 +7,11 @@ mod source;
 
 pub use diagnostic::{Diagnostic, Diagnostics, Label, Severity};
 pub use render::Renderer;
-/// where to report a bug of the compiler, named by the messages of internal
-/// errors
+
 pub const ISSUES: &str = "https://github.com/vigil-lang/vigil/issues";
 
 pub use source::{FileId, SourceFile, SourceMap, Span};
 
-/// a number and a noun, in the plural unless the number is 1, for messages:
-/// `plural(1, "value")` is `1 value`, `plural(3, "value")` is `3 values`
 pub fn plural<N: std::fmt::Display + PartialEq + From<u8>>(n: N, noun: &str) -> String {
     if n == N::from(1) {
         format!("{n} {noun}")

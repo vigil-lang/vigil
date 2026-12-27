@@ -1,6 +1,5 @@
-//! the highlighting of the editor integrations (`editors/`) knows every
-//! keyword of the lexer: adding a keyword to Vigil without adding it to the
-//! grammars fails here.
+//! Tests that the editor grammars know every keyword and follow the compiler
+//! version.
 
 use std::path::Path;
 
@@ -11,7 +10,6 @@ fn read(relative: &str) -> String {
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
-/// is `word` in `text` as a whole word?
 fn has_word(text: &str, word: &str) -> bool {
     text.match_indices(word).any(|(i, _)| {
         let before = text[..i].chars().next_back();

@@ -1,16 +1,4 @@
-//! this module checks the declarations of maps and event streams, and
-//! defines their methods.
-//!
-//! ```text
-//! map counts: Hash[u32, u64](max_entries=1024)     # also LruHash, PerCpuHash
-//! map slots: Array[Counters, 4]                     # also PerCpuArray; keys are u32
-//! event alerts: RingBuf[Alert](size=256 * 1024)
-//! map stages: ProgArray(max_entries=4)              # programs, for tail calls
-//! ```
-//!
-//! A lookup returns a `ref[V]` into the memory of the map. Keys and values
-//! are built on the stack (512 bytes), so they are limited to
-//! `MAX_ENTRY_SIZE`, except array values, which are used in place.
+//! The declarations of maps and event streams, and their methods.
 
 use vigil_diagnostics::{Diagnostic, codes};
 use vigil_target::Feature;
@@ -19,26 +7,24 @@ use crate::db::{Db, Value};
 use crate::hir::*;
 use crate::ty::{IntTy, TyId, TyKind};
 
-/// the kind of a map, as its declaration names it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MapKind {
     Hash,
-    /// a hash map that evicts the least recently used entry when full
+
     LruHash,
-    /// a hash map with one value per CPU
+
     PerCpuHash,
-    /// an array, indexed by `u32`, whose entries all exist from the start
+
     Array,
-    /// an array with one value per CPU
+
     PerCpuArray,
-    /// a ring buffer of events, declared with `event`
+
     RingBuf,
-    /// programs to jump to with `tail_call`
+
     ProgArray,
 }
 
 impl MapKind {
-    /// every kind, in the order the error for an unknown one lists them
     pub const ALL: [MapKind; 7] = [
         MapKind::Hash,
         MapKind::LruHash,
@@ -49,7 +35,6 @@ impl MapKind {
         MapKind::ProgArray,
     ];
 
-    /// the name of the kind, as written in a declaration
     pub fn name(self) -> &'static str {
         match self {
             MapKind::Hash => "Hash",
@@ -62,7 +47,6 @@ impl MapKind {
         }
     }
 
-    /// the kernel's number for the kind: `BPF_MAP_TYPE_*`
     pub fn bpf_type(self) -> u32 {
         match self {
             MapKind::Hash => 1,
@@ -75,64 +59,52 @@ impl MapKind {
         }
     }
 
-    /// whether the map is an array, `Array` or `PerCpuArray`
     pub fn is_array(self) -> bool {
         matches!(self, MapKind::Array | MapKind::PerCpuArray)
     }
 
-    /// whether the map is a hash map, of any of the three kinds
     pub fn is_hash(self) -> bool {
         matches!(self, MapKind::Hash | MapKind::LruHash | MapKind::PerCpuHash)
     }
 
-    /// whether the map holds one value per CPU
     pub fn is_per_cpu(self) -> bool {
         matches!(self, MapKind::PerCpuHash | MapKind::PerCpuArray)
     }
 }
 
-/// what a checked map declaration says: the kind, the types, and the size
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MapInfo {
     pub kind: MapKind,
-    /// the key type: `u32` for arrays and program arrays, `()` for ring
-    /// buffers
+
     pub key: TyId,
-    /// the value type: the events for a ring buffer, `u32` for a program
-    /// array
+
     pub value: TyId,
-    /// the number of entries, or the size in bytes of a ring buffer
+
     pub max_entries: u32,
 }
 
-/// the methods of maps, resolved by the type checker
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MapMethod {
-    /// `get(key) -> ref[V]?`, and `map[index]` for an array
     Get,
-    /// `get_or_insert(key, default) -> ref[V]`, aborts if the map is full
+
     GetOrInsert,
-    /// `insert(key, value) -> bool`: true on success
+
     Insert,
-    /// `remove(key) -> bool`: true if the key was present
+
     Remove,
-    /// `contains(key) -> bool`
+
     Contains,
-    /// `emit(event) -> bool`, on a ring buffer: false if it is full
+
     Emit,
-    /// `tail_call(ctx, index)` on a program array: jumps to the program at
-    /// `index` without return, or goes on if there is none
+
     TailCall,
-    /// `count() -> u64` on a ring buffer, in tests only: the events emitted
-    /// so far, for a test simulator (`vigil` has none)
+
     Count,
-    /// `last() -> V?` on a ring buffer, in tests only: the last event emitted,
-    /// for a test simulator (`vigil` has none)
+
     Last,
 }
 
 impl MapMethod {
-    /// the method of that name, if maps have one
     pub fn by_name(name: &str) -> Option<MapMethod> {
         Some(match name {
             "get" => MapMethod::Get,
@@ -148,7 +120,6 @@ impl MapMethod {
         })
     }
 
-    /// whether maps of the kind have the method
     pub fn applies_to(self, kind: MapKind) -> bool {
         match self {
             MapMethod::Emit | MapMethod::Count | MapMethod::Last => kind == MapKind::RingBuf,
@@ -160,14 +131,10 @@ impl MapMethod {
         }
     }
 
-    /// whether only tests may call the method, because it reads the events
-    /// a test simulator recorded
     pub fn test_only(self) -> bool {
         matches!(self, MapMethod::Count | MapMethod::Last)
     }
 
-    /// the names of the methods maps of the kind have, for messages. Without
-    /// `tests`, the methods only tests may call are left out
     pub fn names_for(kind: MapKind, tests: bool) -> Vec<&'static str> {
         [
             "get",
@@ -188,16 +155,11 @@ impl MapMethod {
     }
 }
 
-/// the largest key or value of a map, well below the stack size because
-/// they are built on it
 const MAX_ENTRY_SIZE: u64 = 256;
-/// the largest value of an array, used in place. The kernel allocates
-/// per-CPU values in units of 32 KiB
+
 const MAX_ARRAY_VALUE_SIZE: u64 = 32 * 1024;
 
 impl Db<'_> {
-    /// checking the map declarations of the package. Each valid one goes in
-    /// [`Db::maps`], an invalid one is reported and left out.
     pub(crate) fn collect_maps(&mut self) {
         let package = self.package;
         for (id, _) in package.maps.iter() {
@@ -207,19 +169,15 @@ impl Db<'_> {
         }
     }
 
-    /// no map, after reporting why
     fn map_error(&mut self, diagnostic: Diagnostic) -> Option<MapInfo> {
         self.diags.push(diagnostic);
         None
     }
 
-    /// checking a map declaration: the kind (with `event` only for ring
-    /// buffers), its arguments and size, and the key and value types. The
-    /// first error is reported and gives `None`.
     fn map_info(&mut self, id: MapId) -> Option<MapInfo> {
         let package = self.package;
         let data = &package.maps[id];
-        // the declaration of a map of the kind, for the labels
+
         let usage = |kind: MapKind| match kind {
             MapKind::RingBuf => "`event name: RingBuf[T](size=N)`".to_string(),
             MapKind::ProgArray => "`map name: ProgArray(max_entries=N)`".to_string(),
@@ -276,7 +234,7 @@ impl Db<'_> {
         };
 
         let u32_ty = self.types.int(IntTy::U32);
-        // where the key and value types are written, for the errors on them
+
         let (mut key_span, mut value_span) = (None, None);
         let (key, value, entries) = if kind.is_array() {
             let [TypeArgRef::Type(value_ref), length] = data.args.as_slice() else {
@@ -323,8 +281,6 @@ impl Db<'_> {
             (key, self.lower_ty(data.module, value), None)
         };
 
-        // `max_entries=N` for a hash map or a program array, `size=N` for a
-        // ring buffer. An array has its length in its type arguments.
         let param_name = match kind {
             MapKind::RingBuf => Some("size"),
             k if k.is_hash() || k == MapKind::ProgArray => Some("max_entries"),
@@ -420,8 +376,7 @@ impl Db<'_> {
                 );
             }
             let (size, _) = self.size_of(ty);
-            // the values of an array are used in place, through references.
-            // Other keys and values are built on the stack.
+
             let array_value =
                 what == "value" && matches!(kind, MapKind::Array | MapKind::PerCpuArray);
             let limit = if array_value {
@@ -451,8 +406,6 @@ impl Db<'_> {
         })
     }
 
-    /// whether values of a type can live in map memory: no references,
-    /// contexts, strings or floats
     pub fn storable(&self, ty: TyId) -> bool {
         match self.types.kind(ty) {
             TyKind::Int(_) | TyKind::Bool | TyKind::Error => true,
@@ -466,7 +419,7 @@ impl Db<'_> {
                 .flatten()
                 .all(|&f| self.storable(f)),
             TyKind::Option(inner) | TyKind::Array(inner, _) => self.storable(*inner),
-            // a kernel pointer is stored as its address
+
             TyKind::KPtr(_) => true,
             TyKind::Str
             | TyKind::Unit
@@ -479,15 +432,6 @@ impl Db<'_> {
         }
     }
 
-    /// the size and alignment of a type in memory, which must agree with the
-    /// code generators
-    ///
-    /// Fields are laid out as in C. A `@network_order` struct (a header) has
-    /// no padding, and its alignment is the one of C if its fields fall at
-    /// the same offsets as in C, 1 otherwise. An enum is a 4-byte tag when no
-    /// variant has values, else an 8-byte tag and the largest payload in
-    /// 8-byte words. An option of a reference is a nullable pointer, any
-    /// other option a flag byte and the value.
     pub fn size_of(&self, ty: TyId) -> (u64, u64) {
         fn record(fields: impl Iterator<Item = (u64, u64)>) -> (u64, u64) {
             let mut size: u64 = 0;

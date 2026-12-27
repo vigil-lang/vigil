@@ -1,15 +1,9 @@
-//! this module computes the line diffs that `vigil fmt --diff` prints. We
-//! use a full LCS table, quadratic in time and memory, but it is fine for a
-//! source file and its formatted version.
+//! Line diffs printed by vigil fmt --diff.
 
-/// the unified diff of `old` and `new`, with three lines of context, empty
-/// when they are equal. The new side is named `name (formatted)`. Changes
-/// close enough share a hunk, so no context line is printed twice.
 pub fn unified(old: &str, new: &str, name: &str) -> String {
     let a: Vec<&str> = old.lines().collect();
     let b: Vec<&str> = new.lines().collect();
-    // `lcs[i][j]` is the LCS length of `a[i..]` and `b[j..]`. We fill it
-    // from the ends so the walk below can go forwards
+
     let mut lcs = vec![vec![0u32; b.len() + 1]; a.len() + 1];
     for i in (0..a.len()).rev() {
         for j in (0..b.len()).rev() {
@@ -20,7 +14,7 @@ pub fn unified(old: &str, new: &str, name: &str) -> String {
             };
         }
     }
-    // the edit script, as `(kind, line of a, line of b)`
+
     let mut ops = Vec::new();
     let (mut i, mut j) = (0, 0);
     while i < a.len() || j < b.len() {
@@ -29,8 +23,6 @@ pub fn unified(old: &str, new: &str, name: &str) -> String {
             i += 1;
             j += 1;
         } else if i < a.len() && (j == b.len() || lcs[i + 1][j] >= lcs[i][j + 1]) {
-            // on a tie we remove first, so a changed block shows all old
-            // lines and then all new ones
             ops.push(('-', i, j));
             i += 1;
         } else {
@@ -73,7 +65,7 @@ pub fn unified(old: &str, new: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    //! testing the hunks of a one-line change and of a split line
+
     use super::unified;
 
     #[test]

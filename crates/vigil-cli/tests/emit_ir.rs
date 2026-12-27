@@ -1,12 +1,9 @@
-//! what `vigil build --emit ir` gives: with clang, the IR the object is
-//! built from, so a program that needs more stack shows its locals in
-//! scratch
+//! Tests of the LLVM IR given by vigil build --emit ir.
 
 use std::process::Command;
 
 use vigil_codegen_llvm::clang::Clang;
 
-/// a program whose 640 bytes of locals do not fit in the 512 bytes of stack
 const BIG: &str = "\
 from std.net import XdpContext, XdpAction, Byte
 

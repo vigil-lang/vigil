@@ -1,9 +1,4 @@
-//! this module implements the interpreter of `comptime` functions and
-//! `comptime:` blocks, over the HIR and its inference results. The arithmetic
-//! is the one of eBPF, because the value replaces one computed at run time:
-//! integers wrap, `x // 0` is `0`, `x % 0` is `x`, shifts are modulo the
-//! width. `FUEL` and `MAX_DEPTH` bound an evaluation, so a loop that never
-//! ends gives an error and does not hang the compiler
+//! The interpreter of comptime functions and blocks.
 
 use la_arena::ArenaMap;
 
@@ -14,29 +9,25 @@ use crate::resolve::{Builtin, Math};
 use crate::ty::{IntTy, TyId, TyKind, Types};
 use vigil_diagnostics::Span;
 
-/// a value computed at compile time
 #[derive(Clone, Debug, PartialEq)]
 pub enum CValue {
-    /// an integer of any type, already wrapped to it
     Int(i128),
     Bool(bool),
     Float(f64),
     Array(Vec<CValue>),
-    /// the fields of a struct, in declaration order
+
     Struct(Vec<CValue>),
     Option(Option<Box<CValue>>),
-    /// a variant of an enum, by index, with its fields
+
     Enum(u32, Vec<CValue>),
-    /// what a function without a return value gives
+
     Unit,
 }
 
-/// the steps an evaluation may take
 const FUEL: u64 = 10_000_000;
-/// how deep the calls of an evaluation may nest
+
 const MAX_DEPTH: u32 = 64;
 
-/// how a statement ends: go to the next one, or leave the loop or function
 enum Flow {
     Next,
     Return(CValue),
@@ -44,21 +35,18 @@ enum Flow {
     Continue,
 }
 
-/// the result of a step of an evaluation, or why it failed
 type Eval<T> = Result<T, EvalError>;
 
-/// why an evaluation failed, and where
 #[derive(Clone, Debug)]
 pub(crate) struct EvalError {
     pub message: String,
-    /// the failing expression or statement, then the call of each function
-    /// it is in, innermost first, each with the function it is written in
+
     pub places: Vec<(FnId, Span)>,
-    /// whether the place in the current function is recorded already
+
     located: bool,
-    /// why the rule exists, when it is not obvious
+
     pub note: Option<String>,
-    /// the constant whose value was missing
+
     pub missing: Option<ConstId>,
 }
 
@@ -68,8 +56,6 @@ impl EvalError {
         self
     }
 
-    /// recording where the error is in the current function, unless an
-    /// inner expression did already
     fn at(mut self, function: FnId, span: Option<Span>) -> Self {
         if let (false, Some(span)) = (self.located, span) {
             self.places.push((function, span));
@@ -97,22 +83,18 @@ impl From<&str> for EvalError {
     }
 }
 
-/// the interpreter, with what it reads from the analysis and the fuel and
-/// depth left
 pub(crate) struct Interp<'a> {
     pub package: &'a Package,
     pub bodies: &'a ArenaMap<FnId, InferenceResult>,
     pub types: &'a Types,
     pub consts: &'a ArenaMap<ConstId, (TyId, Option<ConstValue>)>,
     pub comptime_consts: &'a ArenaMap<ConstId, CValue>,
-    /// the signatures of functions, for the default values of parameters
+
     pub fn_sigs: &'a ArenaMap<FnId, FnSig>,
     fuel: u64,
     depth: u32,
 }
 
-/// wrapping an integer to the width of a type, as eBPF does: the low bits,
-/// read as signed or not
 pub fn wrap(value: i128, int: IntTy) -> i128 {
     let bits = int.bits();
     let mask = (1u128 << bits) - 1;
@@ -124,8 +106,6 @@ pub fn wrap(value: i128, int: IntTy) -> i128 {
     }
 }
 
-/// the activation of a function: its body, its inference result and the
-/// values of its locals (`None` until assigned)
 struct Frame<'b> {
     function: FnId,
     body: &'b Body,
@@ -135,8 +115,6 @@ struct Frame<'b> {
 }
 
 impl<'a> Interp<'a> {
-    /// creating an interpreter with full fuel. The fuel is never refilled, so
-    /// it bounds everything this interpreter runs.
     pub fn new(
         package: &'a Package,
         bodies: &'a ArenaMap<FnId, InferenceResult>,
@@ -157,8 +135,6 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// the default values of the parameters of `f`, without `self` for a
-    /// method
     fn defaults(&self, f: FnId, method: bool) -> Vec<Option<CValue>> {
         let Some(sig) = self.fn_sigs.get(f) else {
             return Vec::new();
@@ -178,7 +154,6 @@ impl<'a> Interp<'a> {
             .collect()
     }
 
-    /// taking one unit of fuel, or failing when there is none left
     fn step(&mut self) -> Eval<()> {
         if self.fuel == 0 {
             return Err(
@@ -191,21 +166,17 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
-    /// calling a function, with the arguments in parameter order
     pub fn call(&mut self, function: FnId, args: Vec<CValue>) -> Eval<CValue> {
         Ok(self.call_keeping_self(function, args)?.0)
     }
 
-    /// calling a function, returning also the final value of the first
-    /// parameter (what a `@mut` method leaves in `self`)
     pub(crate) fn call_keeping_self(
         &mut self,
         function: FnId,
         args: Vec<CValue>,
     ) -> Eval<(CValue, CValue)> {
         let data = &self.package.fns[function];
-        // here we stop at a helper reached through a run-time function, a
-        // direct call from comptime code is a type error already
+
         if data
             .decorators
             .iter()
@@ -235,7 +206,7 @@ impl<'a> Interp<'a> {
         for (i, arg) in args.into_iter().enumerate() {
             frame.locals[i] = Some(arg);
         }
-        // an error leaving the function is placed again at the call
+
         let flow = self.block(&mut frame, &data.body.root).map_err(|mut e| {
             e.located = false;
             e
@@ -253,10 +224,6 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// running the `comptime:` blocks of a run-time function in order, in one
-    /// frame, so a block sees what the blocks before it assigned. It returns
-    /// the values of the variables after each block, or the failed block and
-    /// the message.
     pub fn run_blocks(
         &mut self,
         function: FnId,
@@ -290,7 +257,6 @@ impl<'a> Interp<'a> {
         Ok(out)
     }
 
-    /// running the statements of a block until one leaves it
     fn block(&mut self, frame: &mut Frame, block: &Block) -> Eval<Flow> {
         for &stmt in block {
             match self.stmt(frame, stmt)? {
@@ -301,7 +267,6 @@ impl<'a> Interp<'a> {
         Ok(Flow::Next)
     }
 
-    /// running a statement, placing an error at it
     fn stmt(&mut self, frame: &mut Frame, id: StmtId) -> Eval<Flow> {
         self.stmt_here(frame, id)
             .map_err(|e| e.at(frame.function, frame.spans.stmts.get(id).copied()))
@@ -376,8 +341,7 @@ impl<'a> Interp<'a> {
                             [start, end] => (*start, *end),
                             _ => return Err("invalid range".into()),
                         };
-                        // the items are built before the loop runs, so here we
-                        // stop a range longer than the fuel before allocating it
+
                         if end - start > FUEL as i128 {
                             return Err(EvalError::from(format!(
                                 "the range has {} items",
@@ -409,8 +373,6 @@ impl<'a> Interp<'a> {
                 body: loop_body,
                 ..
             } => {
-                // `@bounded(N)` stops the loop after N iterations, as the
-                // compiled code does
                 let bound = frame.res.loop_bounds.get(id).copied();
                 let mut count = 0u64;
                 while bound.is_none_or(|b| count < b) && self.boolean(frame, *cond)? {
@@ -444,8 +406,6 @@ impl<'a> Interp<'a> {
         Ok(Flow::Next)
     }
 
-    /// whether `value` matches the pattern, binding its names on the way. A
-    /// string or float pattern is an error
     fn matches(&mut self, frame: &mut Frame, pat: PatId, value: &CValue) -> Eval<bool> {
         let body = frame.body;
         Ok(match &body.pats[pat] {
@@ -500,8 +460,6 @@ impl<'a> Interp<'a> {
         })
     }
 
-    /// the value of a constant, computed by a comptime function or written as
-    /// an integer or boolean
     fn constant(&self, c: ConstId) -> Eval<CValue> {
         match (self.comptime_consts.get(c), self.consts.get(c)) {
             (Some(value), _) => Ok(value.clone()),
@@ -518,7 +476,6 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// the value of an expression that must be a `bool`
     fn boolean(&mut self, frame: &mut Frame, e: ExprId) -> Eval<bool> {
         match self.expr(frame, e)? {
             CValue::Bool(b) => Ok(b),
@@ -526,7 +483,6 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// the value of an expression that must be an integer
     fn int(&mut self, frame: &mut Frame, e: ExprId) -> Eval<i128> {
         match self.expr(frame, e)? {
             CValue::Int(v) => Ok(v),
@@ -534,8 +490,6 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// the local and the path of field and element indices of an assignable
-    /// expression. Indices are checked here, before anything is assigned.
     fn place(&mut self, frame: &mut Frame, e: ExprId) -> Eval<(usize, Vec<usize>)> {
         match &frame.body.exprs[e] {
             Expr::Name(_) => match frame.res.res.get(e) {
@@ -567,7 +521,6 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// writing a value to an assignable expression
     fn assign(&mut self, frame: &mut Frame, target: ExprId, value: CValue) -> Eval<()> {
         let (local, path) = self
             .place(frame, target)
@@ -587,7 +540,6 @@ impl<'a> Interp<'a> {
         Ok(())
     }
 
-    /// the value of an expression, placing an error at it
     fn expr(&mut self, frame: &mut Frame, e: ExprId) -> Eval<CValue> {
         self.expr_here(frame, e)
             .map_err(|err| err.at(frame.function, frame.spans.exprs.get(e).copied()))
@@ -705,8 +657,6 @@ impl<'a> Interp<'a> {
         Ok(value)
     }
 
-    /// wrapping an integer to the type of an expression, when it is an
-    /// integer type
     fn int_result(&self, value: i128, ty: Option<TyId>) -> CValue {
         match ty.map(|t| self.types.kind(t)) {
             Some(TyKind::Int(int)) => CValue::Int(wrap(value, *int)),
@@ -714,8 +664,6 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// a binary operation, where `ty` is the type of the left operand and sets
-    /// the width of the result. If it is not an integer type we use `i64`.
     fn binary(&mut self, op: BinaryOp, a: CValue, b: CValue, ty: TyId) -> Eval<CValue> {
         use BinaryOp::*;
         Ok(match (a, b) {
@@ -771,9 +719,7 @@ impl<'a> Interp<'a> {
         })
     }
 
-    /// the value of a call to a function, a method, a constructor or a builtin
     fn call_expr(&mut self, frame: &mut Frame, callee: ExprId, args: &[Arg]) -> Eval<CValue> {
-        // the name of the callee as written, for the errors
         let callee_name = match &frame.body.exprs[callee] {
             Expr::Name(name) => name.clone(),
             Expr::Field { name, .. } => name.text.clone(),
@@ -786,7 +732,7 @@ impl<'a> Interp<'a> {
                 format!("`{callee_name}` cannot run at compile time").into()
             }
         };
-        // `print` takes strings, which only exist in the running program
+
         if frame.res.res.get(callee) == Some(&Res::Builtin(Builtin::Print)) {
             return Err(cannot_run());
         }
@@ -824,8 +770,7 @@ impl<'a> Interp<'a> {
                 if !changes_self {
                     return self.call(f, ordered);
                 }
-                // a `@mut` method changes `self` in place, so we write its
-                // final value back to the receiver
+
                 let (result, receiver) = self.call_keeping_self(f, ordered)?;
                 self.assign(frame, base, receiver)?;
                 Ok(result)
@@ -865,8 +810,6 @@ impl<'a> Interp<'a> {
         }
     }
 
-    /// the value of a call to a builtin. Converting an `f64` to an integer
-    /// truncates it and fails when the result does not fit.
     fn builtin(&mut self, builtin: Builtin, values: Vec<CValue>) -> Eval<CValue> {
         let one = || {
             values
@@ -931,12 +874,8 @@ impl<'a> Interp<'a> {
     }
 }
 
-/// the error of a builtin that only exists in the running program. The
-/// caller replaces it by an error naming the builtin
 const UNAVAILABLE_BUILTIN: &str = "this builtin is not available at compile time";
 
-/// the arguments of a call in parameter order: positional ones by position,
-/// keyword ones by name, and the defaults for the rest
 fn order(
     names: &[String],
     defaults: &[Option<CValue>],

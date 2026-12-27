@@ -1,28 +1,20 @@
-//! this module runs clang to turn LLVM IR into an eBPF object. The IR goes
-//! in on standard input and the object comes out on standard output, so we
-//! write no temporary file.
+//! Runs clang to turn LLVM IR into an eBPF object.
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// the oldest clang whose IR syntax we use (opaque pointers)
 pub const MIN_VERSION: u32 = 15;
 
-/// a clang that can compile the generated IR
 #[derive(Clone, Debug)]
 pub struct Clang {
-    /// what to run: a path, or a name looked up on the `PATH`
     pub path: PathBuf,
-    /// the major version, at least [`MIN_VERSION`]
+
     pub version: u32,
 }
 
 impl Clang {
-    /// finding the clang of `$VIGIL_CLANG`, or `clang` on the `PATH`, and
-    /// its version. It fails when it cannot be run, does not say it is
-    /// clang, or is older than [`MIN_VERSION`].
     pub fn discover() -> Result<Clang, String> {
         let path =
             std::env::var_os("VIGIL_CLANG").map_or_else(|| PathBuf::from("clang"), PathBuf::from);
@@ -45,17 +37,10 @@ impl Clang {
         Ok(Clang { path, version })
     }
 
-    /// compiling IR to an eBPF ELF object for a CPU version (`v3` has 32-bit
-    /// jumps, from Linux 5.1). The error is what clang printed, or why it
-    /// could not run, or that it ran longer than [`timeout`].
-    ///
-    /// With `$VIGIL_SAVE_IR` the IR is also written to that file, to look at
-    /// what clang failed on.
     pub fn compile(&self, ir: &str, cpu: &str) -> Result<Vec<u8>, ClangError> {
         self.compile_within(ir, cpu, timeout())
     }
 
-    /// compiling as [`Clang::compile`] does, killing clang after `limit`
     pub fn compile_within(
         &self,
         ir: &str,
@@ -75,9 +60,7 @@ impl Clang {
             .map_err(|e| {
                 ClangError::Failed(format!("could not run `{}`: {e}", self.path.display()))
             })?;
-        // here we write and read in threads, so we can kill a clang that
-        // hangs. After a kill we do not join them, because a child of clang
-        // may still hold the pipes.
+
         let mut stdin = child.stdin.take().expect("stdin is piped");
         let ir = ir.to_owned();
         let writer = std::thread::spawn(move || stdin.write_all(ir.as_bytes()));
@@ -111,9 +94,7 @@ impl Clang {
         );
         if !status.success() || stdout.is_empty() {
             let stderr = String::from_utf8_lossy(&stderr);
-            // here we drop the cross-compilation warning of wrapped compilers
-            // (Nix), and the stack dump after a backend crash, which only
-            // matters to LLVM developers
+
             let message: Vec<_> = stderr
                 .lines()
                 .filter(|l| !l.contains("cc-wrapper") && !l.contains("nix-wrapped"))
@@ -131,20 +112,15 @@ impl Clang {
     }
 }
 
-/// why clang gave no object
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClangError {
-    /// what clang printed, or why it could not run
     Failed(String),
-    /// clang ran longer than this many seconds and was killed
+
     TimedOut(u64),
 }
 
-/// the default time clang may take, in seconds
 pub const DEFAULT_TIMEOUT: u64 = 120;
 
-/// the time clang may take: `$VIGIL_CLANG_TIMEOUT` seconds, or
-/// [`DEFAULT_TIMEOUT`]. `0` means no limit.
 pub fn timeout() -> Option<Duration> {
     let seconds = std::env::var("VIGIL_CLANG_TIMEOUT")
         .ok()
@@ -153,7 +129,6 @@ pub fn timeout() -> Option<Duration> {
     (seconds > 0).then(|| Duration::from_secs(seconds))
 }
 
-// the fake clang is a shell script, so these tests are Unix only
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

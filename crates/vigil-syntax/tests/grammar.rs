@@ -1,11 +1,8 @@
-//! small tests of the grammar and its error recovery. A snapshot has the
-//! tree without trivia and then the rendered errors. Every case also checks
-//! that the tree is lossless.
+//! Tests of the grammar and its error recovery.
 
 use vigil_diagnostics::{Diagnostics, Renderer, SourceMap};
 use vigil_syntax::parse;
 
-/// the tree of a text without trivia, and its rendered errors if any
 fn check(text: &str) -> String {
     let parse = parse(text);
     assert_eq!(parse.syntax().to_string(), text, "not lossless");
@@ -102,7 +99,6 @@ fn reports_an_unterminated_string() {
     insta::assert_snapshot!(check("def f():\n    print(\"abc)\n"));
 }
 
-/// the rendered errors of each text, for the tests of the messages
 fn errors(texts: &[&str]) -> String {
     let mut out = String::new();
     for text in texts {
@@ -122,8 +118,6 @@ fn errors(texts: &[&str]) -> String {
     out
 }
 
-/// one error for a bad list, with the opening bracket when the error is on
-/// a later line
 #[test]
 fn reports_bad_lists_once() {
     insta::assert_snapshot!(errors(&[
@@ -138,7 +132,6 @@ fn reports_bad_lists_once() {
     ]));
 }
 
-/// a header without its `:` gives one error, and its block is still parsed
 #[test]
 fn recovers_from_a_bad_header() {
     insta::assert_snapshot!(errors(&[
@@ -147,7 +140,6 @@ fn recovers_from_a_bad_header() {
     ]));
 }
 
-/// helps for what other languages write differently
 #[test]
 fn explains_syntax_of_other_languages() {
     insta::assert_snapshot!(errors(&[
@@ -177,9 +169,6 @@ fn parses_lone_expressions() {
     assert_eq!(parse.syntax().to_string(), "a b");
 }
 
-/// deciding if a generic argument is a type looks ahead to its `]`, and a
-/// long scan must not look like a stuck parser. `long_brackets.vg` has
-/// brackets open over a whole file
 #[test]
 fn long_generic_arguments_do_not_exhaust_the_parser() {
     let ones = vec!["1"; 300].join(", ");

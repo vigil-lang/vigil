@@ -1,24 +1,16 @@
-//! this module defines a typed view of the syntax tree. Each type wraps a
-//! [`SyntaxNode`] (enums like [`Expr`] wrap one of several kinds), and
-//! accessors walk the children each time. A part is found by kind, not by
-//! position, and is an `Option` because a tree with errors may miss it.
-//! When two children have the same kind, the second is found as the second
-//! child of that kind (see [`AssignStmt::value`]).
+//! A typed view of the syntax tree.
 
 use crate::syntax_kind::SyntaxKind::{self, *};
 use crate::syntax_kind::{SyntaxNode, SyntaxToken};
 
-/// a typed node of the tree
 pub trait AstNode: Sized {
-    /// can a node of this kind be viewed as `Self`?
     fn can_cast(kind: SyntaxKind) -> bool;
-    /// the node as `Self`, if its kind fits
+
     fn cast(node: SyntaxNode) -> Option<Self>;
-    /// the untyped node, for its range, text and tokens
+
     fn syntax(&self) -> &SyntaxNode;
 }
 
-// a struct wrapping a node of one kind
 macro_rules! node {
     ($name:ident, $kind:ident) => {
         #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -38,8 +30,6 @@ macro_rules! node {
     };
 }
 
-// an enum over node types, one variant per type with the same name. The
-// kinds are distinct, so the order of the variants doesn't matter
 macro_rules! enum_node {
     ($name:ident { $($variant:ident),* $(,)? }) => {
         #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -66,17 +56,14 @@ macro_rules! enum_node {
     };
 }
 
-/// the first child of `parent` that is an `N`
 fn child<N: AstNode>(parent: &SyntaxNode) -> Option<N> {
     parent.children().find_map(N::cast)
 }
 
-/// the children of `parent` that are `N`s, in order
 fn children<N: AstNode>(parent: &SyntaxNode) -> impl Iterator<Item = N> + use<N> {
     parent.children().filter_map(N::cast)
 }
 
-/// the first token of `kind` directly under `parent`
 fn token(parent: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxToken> {
     parent
         .children_with_tokens()
@@ -84,17 +71,12 @@ fn token(parent: &SyntaxNode, kind: SyntaxKind) -> Option<SyntaxToken> {
         .find(|t| t.kind() == kind)
 }
 
-/// the first significant token directly under `parent`, used for operators
-/// (operands are nodes) and literals
 fn first_token(parent: &SyntaxNode) -> Option<SyntaxToken> {
     parent
         .children_with_tokens()
         .filter_map(|e| e.into_token())
         .find(|t| !t.kind().is_trivia())
 }
-
-// source file and items
-// -------------------------
 
 node!(SourceFile, SOURCE_FILE);
 impl SourceFile {
@@ -117,7 +99,6 @@ enum_node!(Item {
 
 node!(Import, IMPORT);
 impl Import {
-    /// is it `from path import ...` and not `import path`?
     pub fn is_from(&self) -> bool {
         token(&self.0, FROM_KW).is_some()
     }
@@ -127,8 +108,7 @@ impl Import {
     pub fn names(&self) -> impl Iterator<Item = ImportName> + use<> {
         children(&self.0)
     }
-    /// the alias of `import path as alias`. `None` for a `from` import, whose
-    /// aliases are in the [`ImportName`] nodes
+
     pub fn alias(&self) -> Option<Name> {
         child(&self.0)
     }
@@ -179,7 +159,6 @@ impl FnDef {
     }
 }
 
-// the `-> type` of a function, `FnDef::ret_type` looks inside it
 node!(RetType, RET_TYPE);
 
 node!(GenericParamList, GENERIC_PARAM_LIST);
@@ -194,8 +173,7 @@ impl GenericParam {
     pub fn name(&self) -> Option<Name> {
         child(&self.0)
     }
-    /// the protocol bound of a type parameter or the type of a constant
-    /// parameter. Same syntax, the type checker tells them apart
+
     pub fn bound(&self) -> Option<Type> {
         child(&self.0)
     }
@@ -216,14 +194,12 @@ impl Param {
     pub fn ty(&self) -> Option<Type> {
         child(&self.0)
     }
-    /// the default value, after `=`
+
     pub fn default(&self) -> Option<Expr> {
         child(&self.0)
     }
 }
 
-/// the common shape of `struct`, `enum` and `protocol` definitions. The
-/// allowed members differ, but here they are all [`Member`]s
 pub trait OwnerDef: AstNode {
     fn decorators(&self) -> impl Iterator<Item = Decorator> {
         children(self.syntax())
@@ -234,11 +210,11 @@ pub trait OwnerDef: AstNode {
     fn generic_params(&self) -> Option<GenericParamList> {
         child(self.syntax())
     }
-    /// the protocols in parentheses after the name
+
     fn bases(&self) -> Option<BaseList> {
         child(self.syntax())
     }
-    /// the members in order, none if the member list is missing
+
     fn members(&self) -> impl Iterator<Item = Member> {
         child::<MemberList>(self.syntax())
             .into_iter()
@@ -284,7 +260,7 @@ impl Variant {
     pub fn name(&self) -> Option<Name> {
         child(&self.0)
     }
-    /// the payload types, if the variant has a parenthesised list
+
     pub fn fields(&self) -> Option<VariantFields> {
         child(&self.0)
     }
@@ -297,7 +273,6 @@ impl VariantFields {
     }
 }
 
-/// the common shape of `map` and `event` declarations
 pub trait MapLike: AstNode {
     fn decorators(&self) -> impl Iterator<Item = Decorator> {
         children(self.syntax())
@@ -308,7 +283,7 @@ pub trait MapLike: AstNode {
     fn ty(&self) -> Option<Type> {
         child(self.syntax())
     }
-    /// the arguments after the type, `(pinned=True)`
+
     fn arg_list(&self) -> Option<ArgList> {
         child(self.syntax())
     }
@@ -345,15 +320,12 @@ impl TypeAlias {
     }
 }
 
-// names and paths
-// -------------------------
-
 node!(Name, NAME);
 impl Name {
     pub fn ident(&self) -> Option<SyntaxToken> {
         token(&self.0, IDENT)
     }
-    /// the name as a string, empty if the identifier is missing
+
     pub fn text(&self) -> String {
         self.ident()
             .map(|t| t.text().to_string())
@@ -366,7 +338,7 @@ impl NameRef {
     pub fn ident(&self) -> Option<SyntaxToken> {
         token(&self.0, IDENT)
     }
-    /// the name as a string, empty if the identifier is missing
+
     pub fn text(&self) -> String {
         self.ident()
             .map(|t| t.text().to_string())
@@ -381,16 +353,12 @@ impl Path {
     }
 }
 
-/// the segments joined by dots, without trivia
 impl std::fmt::Display for Path {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let segments: Vec<_> = self.segments().map(|s| s.text()).collect();
         f.write_str(&segments.join("."))
     }
 }
-
-// types
-// -------------------------
 
 enum_node!(Type {
     PathType,
@@ -417,9 +385,6 @@ impl OptionType {
 
 node!(ArrayType, ARRAY_TYPE);
 impl ArrayType {
-    /// the type of the elements, `u8[4]` in `u8[4][2]`. A single bracket
-    /// after a path is a [`PathType`] with a generic argument, not an array
-    /// (see the parser's `type_`)
     pub fn element(&self) -> Option<Type> {
         child(&self.0)
     }
@@ -451,9 +416,6 @@ impl ConstArg {
     }
 }
 
-// statements
-// -------------------------
-
 node!(Block, BLOCK);
 impl Block {
     pub fn stmts(&self) -> impl Iterator<Item = Stmt> + use<> {
@@ -484,18 +446,16 @@ impl ExprStmt {
 }
 
 node!(AssignStmt, ASSIGN_STMT);
-/// `target = value`, `target: type = value`, or `target: type`. A tuple
-/// target `a, b = ...` is a [`TupleExpr`]
+
 impl AssignStmt {
     pub fn target(&self) -> Option<Expr> {
         child(&self.0)
     }
-    /// the annotation of `target: type = value`
+
     pub fn ty(&self) -> Option<Type> {
         child(&self.0)
     }
-    /// the second expression child, the first is the target. An annotation
-    /// is a type, not an expression, so it doesn't count
+
     pub fn value(&self) -> Option<Expr> {
         children(&self.0).nth(1)
     }
@@ -506,7 +466,7 @@ impl AugAssignStmt {
     pub fn target(&self) -> Option<Expr> {
         child(&self.0)
     }
-    /// the operator token, `+=` or another
+
     pub fn op(&self) -> Option<SyntaxToken> {
         self.0
             .children_with_tokens()
@@ -530,8 +490,7 @@ impl IfStmt {
     pub fn condition(&self) -> Option<Expr> {
         child(&self.0)
     }
-    /// the block after the condition. The `elif` and `else` blocks are in
-    /// their own nodes
+
     pub fn then_block(&self) -> Option<Block> {
         child(&self.0)
     }
@@ -565,7 +524,7 @@ impl ForStmt {
     pub fn decorators(&self) -> impl Iterator<Item = Decorator> + use<> {
         children(&self.0)
     }
-    /// the name bound by the loop, `i` in `for i in range(4)`
+
     pub fn binding(&self) -> Option<Name> {
         child(&self.0)
     }
@@ -592,7 +551,6 @@ impl WhileStmt {
 
 node!(MatchStmt, MATCH_STMT);
 impl MatchStmt {
-    /// the expression matched on
     pub fn scrutinee(&self) -> Option<Expr> {
         child(&self.0)
     }
@@ -606,8 +564,7 @@ impl MatchArm {
     pub fn pattern(&self) -> Option<Pattern> {
         child(&self.0)
     }
-    /// the condition after `if`, the only expression child (a pattern is not
-    /// an expression)
+
     pub fn guard(&self) -> Option<Expr> {
         child(&self.0)
     }
@@ -627,9 +584,6 @@ impl ComptimeStmt {
     }
 }
 
-// expressions
-// -------------------------
-
 enum_node!(Expr {
     Literal,
     NameExpr,
@@ -646,7 +600,6 @@ enum_node!(Expr {
 
 node!(Literal, LITERAL);
 impl Literal {
-    /// the token of the literal, its kind says which sort it is
     pub fn token(&self) -> Option<SyntaxToken> {
         first_token(&self.0)
     }
@@ -682,7 +635,6 @@ impl TupleExpr {
 
 node!(PrefixExpr, PREFIX_EXPR);
 impl PrefixExpr {
-    /// the operator: `not`, `-` or `~`
     pub fn op(&self) -> Option<SyntaxToken> {
         first_token(&self.0)
     }
@@ -696,11 +648,11 @@ impl BinExpr {
     pub fn lhs(&self) -> Option<Expr> {
         child(&self.0)
     }
-    /// the operator, the only token directly under the node
+
     pub fn op(&self) -> Option<SyntaxToken> {
         first_token(&self.0)
     }
-    /// the second expression child, the first is the left operand
+
     pub fn rhs(&self) -> Option<Expr> {
         children(&self.0).nth(1)
     }
@@ -725,8 +677,6 @@ impl ArgList {
 
 node!(Arg, ARG);
 impl Arg {
-    /// the name of a keyword argument `name=value`, `None` for a positional
-    /// one
     pub fn name(&self) -> Option<Name> {
         child(&self.0)
     }
@@ -740,8 +690,7 @@ impl IndexExpr {
     pub fn base(&self) -> Option<Expr> {
         child(&self.0)
     }
-    /// the indices. They are in their own `INDEX_LIST`, so they are not
-    /// confused with the base
+
     pub fn indices(&self) -> impl Iterator<Item = Expr> + use<> {
         child::<IndexList>(&self.0)
             .into_iter()
@@ -762,15 +711,12 @@ impl FieldExpr {
 }
 
 node!(TryExpr, TRY_EXPR);
-/// `expr?`
+
 impl TryExpr {
     pub fn expr(&self) -> Option<Expr> {
         child(&self.0)
     }
 }
-
-// patterns
-// -------------------------
 
 enum_node!(Pattern {
     WildcardPat,
@@ -785,7 +731,6 @@ node!(WildcardPat, WILDCARD_PAT);
 
 node!(LiteralPat, LITERAL_PAT);
 impl LiteralPat {
-    /// the literal as written, with a leading `-` (a separate token)
     pub fn text(&self) -> String {
         self.0
             .children_with_tokens()
@@ -811,7 +756,7 @@ impl PathPat {
 }
 
 node!(TupleStructPat, TUPLE_STRUCT_PAT);
-/// `Some(x)`: a path and the patterns of its fields
+
 impl TupleStructPat {
     pub fn path(&self) -> Option<Path> {
         child(&self.0)

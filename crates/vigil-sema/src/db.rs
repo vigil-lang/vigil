@@ -1,9 +1,5 @@
-//! this module collects the signatures of the package (fields, variants,
-//! functions, aliases and constants) in a [`Db`]. Bodies are checked only
-//! against these signatures, so their order does not matter.
-//!
-//! aliases and constants depend on each other (array lengths), so we compute
-//! them on demand and memoize them. Meeting one in progress is a cycle.
+//! The signatures of a package: fields, variants, functions, aliases and
+//! constants.
 
 use std::collections::HashSet;
 
@@ -21,17 +17,12 @@ use crate::program::{ContextKind, ProgramInfo};
 use crate::resolve::{Builtin, Def, Scopes};
 use crate::ty::{IntTy, TyId, TyKind, Types};
 
-/// the value of a constant known by the type checker: an integer or a bool.
-/// Arrays and comptime constants are computed after type checking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConstValue {
     Int(i128),
     Bool(bool),
 }
 
-/// a value of the constant evaluator, before checking it against a type.
-/// Integers are unbounded here (within `i128`). Strings are used as
-/// decorator arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Value {
     Int(i128),
@@ -39,90 +30,75 @@ pub enum Value {
     Str(String),
 }
 
-/// the signature of a function
 #[derive(Clone, Debug)]
 pub struct FnSig {
-    /// the parameters by name, including `self`
     pub params: Vec<(String, TyId)>,
-    /// is the first parameter `self`?
+
     pub has_self: bool,
-    /// the return type, `()` when none is written
+
     pub ret: TyId,
-    /// the default value of each parameter, if any
+
     pub defaults: Vec<Option<ConstValue>>,
 }
 
 impl FnSig {
-    /// the parameters given at a call site (without `self`)
     pub fn call_params(&self) -> &[(String, TyId)] {
         &self.params[usize::from(self.has_self)..]
     }
 
-    /// the defaults of [`FnSig::call_params`]
     pub fn call_defaults(&self) -> &[Option<ConstValue>] {
         &self.defaults[usize::from(self.has_self)..]
     }
 }
 
-/// a value computed on demand
 #[derive(Clone, Copy)]
 enum Memo<T> {
-    /// being computed, meeting it again is a cycle
     InProgress,
-    /// already computed
+
     Done(T),
 }
 
-/// the signatures of a package and the state of its type checking.
-/// One `Db` serves one round of analysis: [`Db::collect_signatures`] fills
-/// the tables before any body is checked, and [`crate::Analysis`] takes
-/// them at the end.
 pub struct Db<'p> {
-    /// the package being analysed
     pub package: &'p Package,
-    /// the names visible in each module
+
     pub scopes: Scopes,
-    /// the interned types
+
     pub types: Types,
-    /// the field types of each struct, in order
+
     pub struct_fields: ArenaMap<StructId, Vec<TyId>>,
-    /// the payload types of each variant, `None` for a variant without
-    /// parentheses
+
     pub variant_fields: ArenaMap<EnumId, Vec<Option<Vec<TyId>>>>,
-    /// the signature of each function that is not a template
+
     pub fn_sigs: ArenaMap<FnId, FnSig>,
-    /// the structs that are the context of a program type
+
     pub struct_contexts: ArenaMap<StructId, ContextKind>,
-    /// the structs whose integer fields are big-endian in memory
+
     pub network_order: ArenaMap<StructId, ()>,
-    /// the kernel helpers, with their numbers
+
     pub helpers: ArenaMap<FnId, u32>,
-    /// the functions that are programs or tests
+
     pub programs: ArenaMap<FnId, ProgramInfo>,
-    /// the kind and sizes of each map
+
     pub maps: ArenaMap<MapId, MapInfo>,
-    /// what the target kernels allow
+
     pub options: Options,
     aliases: ArenaMap<AliasId, Memo<TyId>>,
     consts: ArenaMap<ConstId, Memo<(TyId, Option<ConstValue>)>>,
-    /// the generic parameters bound while checking an instance
+
     pub(crate) env: Vec<(String, EnvArg)>,
-    /// the instances in the package, by generic item and arguments
+
     pub(crate) instances: HashMap<(Item, Vec<InstanceArg>), Item>,
-    /// the instances used but not yet in the package
+
     pub requests: Vec<(Item, Vec<InstanceArg>)>,
-    /// the constants computed by a comptime function after type checking,
-    /// with the function and its argument values
+
     pub comptime_consts: Vec<(ConstId, FnId, Vec<Value>)>,
-    /// the array constants written as literals, with their values
+
     pub array_consts: Vec<(ConstId, CValue)>,
-    /// the diagnostics so far
+
     pub diags: Diagnostics,
 }
 
 impl<'p> Db<'p> {
-    /// creating an empty `Db` with the scopes of the package built.
-    /// Building the scopes may already report errors in `diags`.
     pub fn new(package: &'p Package, options: Options, mut diags: Diagnostics) -> Self {
         let scopes = Scopes::build(package, options.btf.clone(), &mut diags);
         Db {
@@ -149,25 +125,18 @@ impl<'p> Db<'p> {
         }
     }
 
-    /// a type as shown in messages
     pub fn display(&self, ty: TyId) -> String {
         self.types.display(self.package, ty, &|_| None)
     }
 
-    /// reporting a diagnostic and returning the error type
     fn error(&mut self, diagnostic: Diagnostic) -> TyId {
         self.diags.push(diagnostic);
         self.types.error
     }
 
-    /// the main function of the module: it resolves every signature, then
-    /// checks decorators, protocols and types that contain themselves.
-    /// Function decorators come last because `@tail` names a map and
-    /// `@property` reads the signatures of its generators.
     pub fn collect_signatures(&mut self) {
         let package = self.package;
         for (id, data) in package.aliases.iter() {
-            // a generic alias is resolved at each use, with its arguments
             if data.generic_params.is_empty() {
                 self.alias_ty(id);
             }
@@ -243,8 +212,6 @@ impl<'p> Db<'p> {
         self.check_infinite_types();
     }
 
-    /// the signature of a function. A parameter without a type, other than
-    /// `self`, is an error.
     fn fn_sig(&mut self, data: &FnData) -> FnSig {
         check_unique(
             data.params.iter().map(|p| &p.name),
@@ -262,8 +229,7 @@ impl<'p> Db<'p> {
                             Owner::Struct(s) => TyKind::Struct(s),
                             Owner::Enum(e) => TyKind::Enum(e),
                         });
-                        // a method takes its receiver by reference, so a
-                        // `@mut` method changes it in place
+
                         self.types.intern(TyKind::Ref(ty))
                     }
                     (Some(_), 0, Some(ty)) => self.error(
@@ -311,9 +277,6 @@ impl<'p> Db<'p> {
         }
     }
 
-    /// the default value of each parameter, an integer or bool constant.
-    /// As in Python, after a parameter with a default every later one
-    /// needs one too.
     fn param_defaults(
         &mut self,
         data: &FnData,
@@ -373,12 +336,6 @@ impl<'p> Db<'p> {
         defaults
     }
 
-    // lowering types
-    // -------------------------
-
-    /// the type a written type stands for in `module`, using the generic
-    /// parameters of the environment. An error is reported once and gives
-    /// the error type.
     pub fn lower_ty(&mut self, module: ModuleId, ty: &TypeRef) -> TyId {
         match ty {
             TypeRef::Missing => self.types.error,
@@ -397,10 +354,6 @@ impl<'p> Db<'p> {
         }
     }
 
-    /// the type a path names, with its arguments: a builtin, a kernel
-    /// struct, a struct or enum (an instance if generic), an alias or a
-    /// generic parameter. One argument after a non-generic type makes an
-    /// array, as in `u8[4]`.
     fn lower_path_ty(
         &mut self,
         module: ModuleId,
@@ -415,7 +368,6 @@ impl<'p> Db<'p> {
             return match arg {
                 EnvArg::Type(ty) if args.is_empty() => ty,
                 EnvArg::Type(ty) => match args {
-                    // `T[N]`, an array of the type parameter
                     [arg] => match self.array_len(module, arg) {
                         Some(len) => self.types.array(ty, len),
                         None => self.types.error,
@@ -497,7 +449,7 @@ impl<'p> Db<'p> {
                 }
                 return self.kernel_ty(id);
             }
-            // `TracepointContext[event]`, typed by the struct of its event
+
             Def::Item(Item::Struct(s))
                 if self.struct_contexts.get(s) == Some(&ContextKind::Tracepoint)
                     && !args.is_empty() =>
@@ -581,7 +533,7 @@ impl<'p> Db<'p> {
         };
         match args {
             [] => base,
-            // `T[N]`, an array
+
             [arg] => match self.array_len(module, arg) {
                 Some(len) => self.types.array(base, len),
                 None => self.types.error,
@@ -595,9 +547,6 @@ impl<'p> Db<'p> {
         }
     }
 
-    /// checking that values can have type `ty`. A kernel struct can't,
-    /// because it lives in kernel memory and is reached only through `kptr`.
-    /// With no span we return the error type without reporting.
     pub fn value_type(&mut self, ty: TyId, span: Option<Span>) -> TyId {
         if let TyKind::Kernel(_) = self.types.kind(ty) {
             let name = self.display(ty);
@@ -613,8 +562,6 @@ impl<'p> Db<'p> {
         ty
     }
 
-    /// the type of a kernel struct from its BTF id. We record its name for
-    /// messages.
     pub fn kernel_ty(&mut self, id: u32) -> TyId {
         if let Some(btf) = &self.options.btf {
             let name = match btf.get(id) {
@@ -628,12 +575,10 @@ impl<'p> Db<'p> {
         self.types.intern(TyKind::Kernel(id))
     }
 
-    /// the length of `T[N]`, a constant from 1 to `u32::MAX`
     fn array_len(&mut self, module: ModuleId, arg: &TypeArgRef) -> Option<u64> {
         let expr = match arg {
             TypeArgRef::Const(expr) => expr.clone(),
-            // the parser can't tell `T[N]` with a constant `N` from a type
-            // with a type argument
+
             TypeArgRef::Type(TypeRef::Path { path, args, .. }) if args.is_empty() => {
                 ConstExpr::Path(path.clone())
             }
@@ -669,7 +614,6 @@ impl<'p> Db<'p> {
         }
     }
 
-    /// the type of an alias without generic parameters
     pub fn alias_ty(&mut self, id: AliasId) -> TyId {
         let data = &self.package.aliases[id];
         if !data.generic_params.is_empty() {
@@ -698,9 +642,6 @@ impl<'p> Db<'p> {
         ty
     }
 
-    /// the type of a use of a generic alias. The arguments are lowered where
-    /// the alias is used. This is not memoized because it depends on the
-    /// arguments, so the in-progress mark lasts only while we lower it.
     fn generic_alias_ty(
         &mut self,
         module: ModuleId,
@@ -762,7 +703,7 @@ impl<'p> Db<'p> {
             };
             env.push((param.name.text.clone(), value));
         }
-        // the alias sees only its own parameters, not those of the use site
+
         let outer = std::mem::replace(&mut self.env, env);
         self.aliases.insert(id, Memo::InProgress);
         let ty = self.lower_ty(data.module, &data.ty);
@@ -771,11 +712,6 @@ impl<'p> Db<'p> {
         ty
     }
 
-    // constants
-    // -------------------------
-
-    /// the type and value of a constant. The value is `None` when the
-    /// constant has errors or is computed after type checking.
     pub fn const_info(&mut self, id: ConstId) -> (TyId, Option<ConstValue>) {
         match self.consts.get(id) {
             Some(Memo::Done(info)) => return *info,
@@ -796,8 +732,6 @@ impl<'p> Db<'p> {
         info
     }
 
-    /// computing a constant for [`Db::const_info`]. Without a declared type
-    /// it is an `i64`, or a `bool` if its value is one.
     fn compute_const(&mut self, id: ConstId) -> (TyId, Option<ConstValue>) {
         let data = &self.package.consts[id];
         check_reserved(&data.name, &mut self.diags);
@@ -876,9 +810,6 @@ impl<'p> Db<'p> {
         (ty, value)
     }
 
-    /// the type of a constant computed by a comptime function. Its type must
-    /// be declared. The call is queued in [`Db::comptime_consts`] and run
-    /// after type checking.
     fn comptime_const(
         &mut self,
         id: ConstId,
@@ -947,8 +878,6 @@ impl<'p> Db<'p> {
         (ty, None)
     }
 
-    /// can comptime code compute values of this type? Only integers, bools
-    /// and arrays of them.
     fn comptime_storable(&self, ty: TyId) -> bool {
         match self.types.kind(ty) {
             TyKind::Int(_) | TyKind::Bool => true,
@@ -957,16 +886,11 @@ impl<'p> Db<'p> {
         }
     }
 
-    /// is the constant a comptime call or an array? These are values of the
-    /// program, not of the type checker, so constant expressions can't use
-    /// them.
     pub fn is_comptime_const(&self, id: ConstId) -> bool {
         let value = &self.package.consts[id].value;
         matches!(value, ConstExpr::Call(..)) || is_array_literal(value)
     }
 
-    /// the type of an array constant, as `W: i32[3] = [1, 2, 3]` or
-    /// `[0] * 3`. Its value is checked and stored in [`Db::array_consts`].
     fn array_const(&mut self, id: ConstId) -> (TyId, Option<ConstValue>) {
         let data = &self.package.consts[id];
         let Some(declared) = &data.ty else {
@@ -1017,8 +941,6 @@ impl<'p> Db<'p> {
         (ty, None)
     }
 
-    /// the value of an array constant, checking the length of every array
-    /// and the range of every integer against `ty`
     fn array_value(&mut self, module: ModuleId, expr: &ConstExpr, ty: TyId) -> Option<CValue> {
         let file = self.package.modules[module].file;
         let span = expr.span().unwrap_or(Span::new(file, 0..0));
@@ -1042,7 +964,7 @@ impl<'p> Db<'p> {
                     .collect();
                 Some(CValue::Array(values?))
             }
-            // `[x] * N`
+
             (ConstExpr::Binary(BinaryOp::Mul, lhs, count, _), TyKind::Array(element, len)) if matches!(**lhs, ConstExpr::Array(ref items, _) if items.len() == 1) =>
             {
                 let ConstExpr::Array(items, _) = &**lhs else {
@@ -1120,9 +1042,6 @@ impl<'p> Db<'p> {
         }
     }
 
-    /// evaluating a constant expression (literals, constants, constant
-    /// generic parameters and operators) with unbounded integers. The caller
-    /// checks the range. `None` means an error, already reported.
     pub fn eval(&mut self, module: ModuleId, expr: &ConstExpr) -> Option<Value> {
         match expr {
             ConstExpr::Missing => None,
@@ -1250,11 +1169,6 @@ impl<'p> Db<'p> {
         }
     }
 
-    // recursive types
-    // -------------------------
-
-    /// reporting structs and enums that contain themselves by value, since
-    /// they would have an infinite size
     fn check_infinite_types(&mut self) {
         let package = self.package;
         let mut reported = HashSet::new();
@@ -1272,8 +1186,6 @@ impl<'p> Db<'p> {
         }
     }
 
-    /// does `outer` contain `target` by value, directly or not? `seen` stops
-    /// cycles that don't go through `target`.
     fn contains(&self, outer: &TyKind, target: &TyKind, seen: &mut HashSet<TyKind>) -> bool {
         if !seen.insert(outer.clone()) {
             return false;
@@ -1298,8 +1210,6 @@ impl<'p> Db<'p> {
         })
     }
 
-    /// the struct or enum stored by value in a field of type `ty`, looking
-    /// through options and arrays. References and pointers store nothing.
     fn nominal_part(&self, ty: TyId) -> Option<TyKind> {
         match self.types.kind(ty) {
             kind @ (TyKind::Struct(_) | TyKind::Enum(_)) => Some(kind.clone()),
@@ -1309,7 +1219,6 @@ impl<'p> Db<'p> {
     }
 }
 
-/// evaluating a binary operation on constants, or the error message
 pub(crate) fn eval_binary(op: BinaryOp, lhs: Value, rhs: Value) -> Result<Value, String> {
     use BinaryOp::*;
     let overflow = || "arithmetic overflow".to_string();
@@ -1319,8 +1228,7 @@ pub(crate) fn eval_binary(op: BinaryOp, lhs: Value, rhs: Value) -> Result<Value,
             Sub => Value::Int(a.checked_sub(b).ok_or_else(overflow)?),
             Mul => Value::Int(a.checked_mul(b).ok_or_else(overflow)?),
             FloorDiv | Rem if b == 0 => return Err("division by zero".into()),
-            // division truncates toward zero as eBPF does, not toward
-            // negative infinity as in Python
+
             FloorDiv => Value::Int(a.checked_div(b).ok_or_else(overflow)?),
             Rem => Value::Int(a.checked_rem(b).ok_or_else(overflow)?),
             Div => return Err("integer division is written `//`".into()),
@@ -1357,7 +1265,6 @@ pub(crate) fn eval_binary(op: BinaryOp, lhs: Value, rhs: Value) -> Result<Value,
     }
 }
 
-/// what a constant value is, in the words of the errors
 pub(crate) fn value_kind(value: &Value) -> &'static str {
     match value {
         Value::Int(_) => "an integer",
@@ -1366,9 +1273,6 @@ pub(crate) fn value_kind(value: &Value) -> &'static str {
     }
 }
 
-/// the error of a binary operation on constants, from the message of
-/// [`eval_binary`], the kinds of the operands and the right operand. The
-/// constants of bodies give the same errors
 pub(crate) fn binary_error(
     op: BinaryOp,
     kinds: (&str, &str),
@@ -1408,7 +1312,6 @@ pub(crate) fn binary_error(
     }
 }
 
-/// the error for an integer that does not fit its type
 pub(crate) fn out_of_range(value: impl std::fmt::Display, int: IntTy, span: Span) -> Diagnostic {
     Diagnostic::error(format!("`{value}` does not fit in `{}`", int.name()))
         .with_code(codes::LITERAL_OUT_OF_RANGE)
@@ -1418,7 +1321,6 @@ pub(crate) fn out_of_range(value: impl std::fmt::Display, int: IntTy, span: Span
         )
 }
 
-/// the error for a type that contains itself
 fn infinite(name: &Ident) -> Diagnostic {
     Diagnostic::error(format!("type `{}` contains itself", name.text))
         .with_code(codes::INFINITE_TYPE)
@@ -1426,8 +1328,6 @@ fn infinite(name: &Ident) -> Diagnostic {
         .with_note("eBPF programs have no heap; store an index into a map instead")
 }
 
-/// reporting names defined twice. Empty names, left by syntax errors, are
-/// skipped.
 fn check_unique<'a>(names: impl Iterator<Item = &'a Ident>, what: &str, diags: &mut Diagnostics) {
     let mut seen: Vec<&Ident> = Vec::new();
     for name in names {
@@ -1447,8 +1347,6 @@ fn check_unique<'a>(names: impl Iterator<Item = &'a Ident>, what: &str, diags: &
     }
 }
 
-/// reporting a type, protocol or constant named as a builtin type, because
-/// the name would be ambiguous in signatures
 fn check_reserved(name: &Ident, diags: &mut Diagnostics) {
     let reserved = IntTy::ALL.iter().any(|i| i.name() == name.text)
         || matches!(name.text.as_str(), "bool" | "str" | "bytes" | "Option");
@@ -1461,7 +1359,6 @@ fn check_reserved(name: &Ident, diags: &mut Diagnostics) {
     }
 }
 
-/// is the expression an array literal, `[...]` or `[x] * N`?
 fn is_array_literal(expr: &ConstExpr) -> bool {
     match expr {
         ConstExpr::Array(..) => true,

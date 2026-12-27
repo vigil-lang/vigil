@@ -1,11 +1,4 @@
-//! this module answers the requests of the editor, each with a query of
-//! `vigil_sema::ide` on the current analysis.
-//!
-//! While the text has a syntax error there is no current analysis. Most
-//! requests then answer nothing. Completion and signature help, which are
-//! asked exactly while the text is incomplete (`x.` or `f(`), analyze a copy
-//! of the text with a made-up name at the cursor (`x.__vigil_complete`) and,
-//! if that does not parse either, use the last analysis that worked.
+//! The answers to the requests of the editor, on the current analysis.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -30,10 +23,8 @@ use crate::position::LineIndex;
 use crate::server::{Server, document_path};
 use crate::world::Snapshot;
 
-/// the name put at the cursor to analyze an incomplete text
 const PLACEHOLDER: &str = "__vigil_complete";
 
-/// the token types of the semantic tokens, in the order of their indices
 pub const TOKEN_TYPES: &[SemanticTokenType] = &[
     SemanticTokenType::NAMESPACE,
     SemanticTokenType::TYPE,
@@ -48,8 +39,6 @@ pub const TOKEN_TYPES: &[SemanticTokenType] = &[
     SemanticTokenType::DECORATOR,
 ];
 
-/// the token modifiers, as bits: a constant is `readonly`, a map `static`
-/// (a variable of the object file, shared by every run)
 pub const TOKEN_MODIFIERS: &[SemanticTokenModifier] = &[
     SemanticTokenModifier::READONLY,
     SemanticTokenModifier::STATIC,
@@ -73,17 +62,14 @@ fn token_type(kind: TokenKind) -> (u32, u32) {
     }
 }
 
-/// an open document with the current analysis of its project
 struct At {
     snapshot: Rc<Snapshot>,
     file: FileId,
-    /// the byte offset of the position of the request
+
     offset: usize,
 }
 
 impl Server {
-    /// the current analysis of a document, with the offset of `position`.
-    /// `None` while the text has a syntax error.
     fn at(&self, uri: &Uri, position: lsp_types::Position) -> Option<At> {
         let (path, _) = document_path(uri.as_str());
         let snapshot = self.world.snapshot(&path)?;
@@ -97,18 +83,12 @@ impl Server {
         })
     }
 
-    /// the text of an open document
     fn text(&self, uri: &Uri) -> Option<(PathBuf, String)> {
         let (path, _) = document_path(uri.as_str());
         let text = self.world.docs.get(&path)?.text.clone();
         Some((path, text))
     }
 
-    /// an analysis of the document at `path`, with the cursor at `cursor`
-    /// of its current text, to ask about `query` (at or before the cursor):
-    /// the current analysis, else the one of a copy with an insertion at the
-    /// cursor that parses, else the last one that worked. The offset of the
-    /// result is `query` in the text of that analysis.
     fn analysis_near(
         &mut self,
         path: &std::path::Path,
@@ -163,9 +143,6 @@ impl Server {
     }
 }
 
-/// where `offset` of the text `new` is in the text `old`, which differs by
-/// one edited region: the same offset before it, the same distance from the
-/// end after it, and the start of the region inside it
 fn moved_offset(old: &str, new: &str, offset: usize) -> usize {
     let prefix = old
         .bytes()
@@ -196,7 +173,6 @@ fn is_ident(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// the identifier around `offset`, as a byte range
 fn word_at(text: &str, offset: usize) -> Option<std::ops::Range<usize>> {
     let bytes = text.as_bytes();
     let mut start = offset.min(bytes.len());
@@ -209,9 +185,6 @@ fn word_at(text: &str, offset: usize) -> Option<std::ops::Range<usize>> {
     }
     (start < end).then_some(start..end)
 }
-
-// ---------------------------------------------------------------------------
-// navigation
 
 pub fn hover(server: &mut Server, p: HoverParams) -> Option<Hover> {
     let q = p.text_document_position_params;
@@ -280,8 +253,7 @@ fn symbol_kind(kind: MemberKind) -> SymbolKind {
 
 pub fn symbols(server: &mut Server, p: DocumentSymbolParams) -> Option<DocumentSymbolResponse> {
     let (path, _) = document_path(p.text_document.uri.as_str());
-    // the outline may come from the last analysis that worked: a stale
-    // outline is better than none while typing
+
     let snapshot = server
         .world
         .snapshot(&path)
@@ -331,7 +303,7 @@ pub fn semantic_tokens(
     for (span, kind) in ide::tokens(analysis, file) {
         let start = index.position(span.range().start);
         let end = index.position(span.range().end);
-        // a token is on one line
+
         if start.line != end.line || end.character <= start.character {
             continue;
         }
@@ -371,7 +343,7 @@ pub fn inlay_hints(server: &mut Server, p: InlayHintParams) -> Option<Vec<InlayH
         if range.end < from || range.start > to {
             continue;
         }
-        // only a name written in the text, and not one with a written type
+
         let written = text.get(range.clone()).unwrap_or("");
         if written.is_empty() || !written.bytes().all(is_ident) {
             continue;
@@ -393,9 +365,6 @@ pub fn inlay_hints(server: &mut Server, p: InlayHintParams) -> Option<Vec<InlayH
     }
     Some(hints)
 }
-
-// ---------------------------------------------------------------------------
-// editing
 
 pub fn formatting(server: &mut Server, p: DocumentFormattingParams) -> Option<Vec<TextEdit>> {
     let (_, text) = server.text(&p.text_document.uri)?;
@@ -437,8 +406,6 @@ fn member_kind(kind: MemberKind) -> CompletionItemKind {
     }
 }
 
-/// is `offset` inside a comment of its line? A `#` inside a string does not
-/// count
 fn in_comment(text: &str, offset: usize) -> bool {
     let line_start = text[..offset].rfind('\n').map_or(0, |i| i + 1);
     let mut quote: Option<char> = None;
@@ -529,8 +496,6 @@ pub fn completion(server: &mut Server, p: CompletionParams) -> Option<Completion
     Some(CompletionResponse::Array(items))
 }
 
-/// the `(` of the call around `offset`, and the number of commas between
-/// it and `offset` at its depth (the index of the current argument)
 fn open_call(text: &str, offset: usize) -> Option<(usize, u32)> {
     let mut depth = 0u32;
     let mut commas = 0;
@@ -542,7 +507,7 @@ fn open_call(text: &str, offset: usize) -> Option<(usize, u32)> {
             b'(' => return Some((i, commas)),
             b'[' => return None,
             b',' if depth == 0 => commas += 1,
-            // a call does not cross a `:` that ends a line (a block)
+
             b'\n' if depth == 0 && text[..i].trim_end().ends_with(':') => return None,
             _ => {}
         }
@@ -618,11 +583,6 @@ pub fn rename(server: &mut Server, p: RenameParams) -> Option<WorkspaceEdit> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// measures of programs and the LLVM IR
-
-/// two lenses above each program of a document: its measures after a build
-/// (or a command to build), and a command to open the LLVM IR
 pub fn code_lens(server: &mut Server, p: CodeLensParams) -> Option<Vec<CodeLens>> {
     let uri = p.text_document.uri;
     let (path, _) = document_path(uri.as_str());
@@ -657,7 +617,7 @@ pub fn code_lens(server: &mut Server, p: CodeLensParams) -> Option<Vec<CodeLens>
         }
         return Some(lenses);
     }
-    // not built yet, or the build failed (its errors are diagnostics)
+
     let failed = build.is_some();
     let missing = server.clang_missing();
     for (function, info) in analysis.programs.iter() {
@@ -676,8 +636,6 @@ pub fn code_lens(server: &mut Server, p: CodeLensParams) -> Option<Vec<CodeLens>
     Some(lenses)
 }
 
-/// the commands of the server: `vigil.build` and `vigil.showIr`, with the
-/// URI of a document
 pub fn execute_command(server: &mut Server, p: ExecuteCommandParams) -> Option<serde_json::Value> {
     let uri = p.arguments.first()?.as_str()?.to_string();
     let (path, _) = document_path(&uri);
@@ -732,7 +690,7 @@ mod tests {
     fn offsets_move_across_an_edit() {
         let old = "abc\ndef\nghi";
         let new = "abc\ndXXef\nghi";
-        // before the edit, inside it, after it
+
         assert_eq!(moved_offset(old, new, 2), 2);
         assert_eq!(moved_offset(old, new, 6), 5);
         assert_eq!(moved_offset(old, new, new.len()), old.len());

@@ -1,8 +1,4 @@
-//! this module implements the type checking of function bodies, by local
-//! inference. `check_fn` checks a body against its signature in the [`Db`]
-//! and gives an [`InferenceResult`]. Integer variables left unbound default
-//! to `i64`, and the error type ([`TyKind::Error`]) unifies with everything,
-//! so an error is reported only once
+//! The type checking of function bodies, by local inference.
 
 use std::collections::HashSet;
 
@@ -18,11 +14,8 @@ use crate::program::{ContextKind, ProgramKind, unknown_decorator};
 use crate::resolve::{Builtin, Def};
 use crate::ty::{IntTy, TyId, TyKind};
 
-/// a local, in [`InferenceResult::locals`]
 pub type LocalId = Idx<Local>;
 
-/// a variable of a body: a parameter, a name assigned or bound by a
-/// pattern, a loop variable or the `result` of `@ensures`
 #[derive(Debug)]
 pub struct Local {
     pub name: String,
@@ -30,134 +23,108 @@ pub struct Local {
     pub span: Span,
 }
 
-/// what a name, a path or a call refers to, for the later phases
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Res {
-    /// a local of the body
     Local(LocalId),
-    /// a constant of the package
+
     Const(ConstId),
-    /// a function called by name
+
     Fn(FnId),
-    /// a method called on a value
+
     Method(FnId),
-    /// a variant of an enum, by index
+
     Variant(EnumId, u32),
-    /// a call that constructs a struct
+
     StructCtor(StructId),
-    /// a field of a struct, by index
+
     Field(u32),
-    /// a builtin of the prelude
+
     Builtin(Builtin),
-    /// the name of a map, as the base of `map[index]`
+
     Map(MapId),
-    /// a method of a map, on the callee
+
     MapMethod(MapId, MapMethod),
-    /// `ctx.parse[H](offset)` on a packet context, on the callee
+
     PacketParse(StructId),
-    /// `ctx.len()` on a packet context, on the callee
+
     PacketLen,
-    /// a field of a kernel struct, an index into `kernel_accesses`
+
     KernelField(u32),
-    /// `kptr[T](address)`, on the callee
+
     KPtrCast,
-    /// `pointer.is_null()` on a kernel pointer, on the callee
+
     KPtrIsNull,
-    /// `ctx.arg(n)` on a kprobe context, on the callee
+
     KprobeArg(u32),
-    /// `ctx.ret()` on a kretprobe context, on the callee
+
     KprobeRet,
-    /// a constant generic parameter, with its value
+
     ConstValue(i128),
-    /// an operator of a struct, on the unary or binary expression: the
-    /// method that implements it (`__add__`)
+
     Operator(FnId),
-    /// `[x] * N`, on the binary expression: an array of `N` copies
+
     Repeat(u64),
 }
 
-/// how a field of a kernel struct is reached
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KernelRead {
-    /// copied with `bpf_probe_read_kernel`
     Probe,
-    /// loaded directly, for a field of a tracepoint context
+
     Direct,
-    /// not read: the address of an embedded struct, for the next accesses
+
     Address,
 }
 
-/// a field access in a kernel struct, relocated at load time (CO-RE).
-/// The offset is the one of the kernel we build for, and the loader fixes
-/// it for the running kernel
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KernelAccess {
-    /// the struct or union accessed (BTF type id)
     pub composite: u32,
-    /// member indices from `composite` to the field, through anonymous
-    /// members
+
     pub path: Vec<u32>,
-    /// offset of the field in the kernel we build for
+
     pub offset: u32,
-    /// how the field is reached
+
     pub read: KernelRead,
 }
 
-/// what we learn from checking a body. Every type in it is resolved, no
-/// inference variable is left
 #[derive(Debug, Default)]
 pub struct InferenceResult {
-    /// the type of every expression. A reference keeps its `ref` type here,
-    /// `derefs` says if it is read
     pub expr_types: ArenaMap<ExprId, TyId>,
-    /// the locals, parameters first and in order
+
     pub locals: Arena<Local>,
-    /// what names, paths, calls and operators refer to
+
     pub res: ArenaMap<ExprId, Res>,
-    /// locals bound by `Bind` patterns
+
     pub pat_locals: ArenaMap<PatId, LocalId>,
-    /// variables of `for` loops
+
     pub for_locals: ArenaMap<StmtId, LocalId>,
-    /// locals declared by assignments
+
     pub decl_locals: ArenaMap<StmtId, LocalId>,
-    /// what the paths of patterns refer to (variants, constants, `Some`)
+
     pub pat_res: ArenaMap<PatId, Res>,
-    /// maximum number of iterations of `@bounded(N)` loops
+
     pub loop_bounds: ArenaMap<StmtId, u64>,
-    /// expressions of reference type whose value is read, that is, copied
-    /// out of the map or the packet
+
     pub derefs: HashSet<ExprId>,
-    /// kernel field accesses, indexed by [`Res::KernelField`]
+
     pub kernel_accesses: Vec<KernelAccess>,
-    /// `result` in `@ensures`: a local only the contracts see, left out by
-    /// code generation
+
     pub result_local: Option<LocalId>,
-    /// augmented assignments (`a += b`) done by an operator method
+
     pub aug_operators: ArenaMap<StmtId, FnId>,
-    /// the `comptime:` blocks of a run-time function, in order
+
     pub comptime_blocks: Vec<StmtId>,
-    /// where `stage()` is called
+
     pub stage_calls: Vec<Span>,
-    /// the program run by each `run(program, packet)`, keyed by the first
-    /// argument, and if the packet is a `Damaged` one
+
     pub runs: ArenaMap<ExprId, (FnId, bool)>,
-    /// calls only tests may make (`run`, `set_time`, `count` and `last` on a
-    /// ring buffer), with the name to report
+
     pub test_calls: Vec<(Span, &'static str)>,
 }
 
-/// the most values a `print` may format, because `bpf_printk` takes at
-/// most three
 const MAX_PRINT_ARGS: usize = 3;
 
-/// the longest format string of a `print`, with its newline and NUL, as the
-/// code generator builds it on the stack
 const MAX_PRINT_FORMAT: usize = 128;
 
-/// checking the body of a function and its contracts against its
-/// signature. Here we also report an `f64` in the signature of a run-time
-/// function, a parameter that hides `result` and a body that may end
-/// without a value. A `@helper` gives an empty result
 pub(crate) fn check_fn(db: &mut Db, id: FnId) -> InferenceResult {
     let package = db.package;
     let data = &package.fns[id];
@@ -165,8 +132,7 @@ pub(crate) fn check_fn(db: &mut Db, id: FnId) -> InferenceResult {
     let sig = db.fn_sigs[id].clone();
     let program = db.programs.get(id).is_some();
     let program_kind = db.programs.get(id).map(|p| p.kind);
-    // a helper has no body, the kernel implements it. A misplaced `@helper`
-    // is already reported
+
     if data
         .decorators
         .iter()
@@ -207,8 +173,7 @@ pub(crate) fn check_fn(db: &mut Db, id: FnId) -> InferenceResult {
             cx.readonly_self = Some(local);
         }
     }
-    // `@requires` is about the parameters, so we check it before the body
-    // declares anything
+
     for contract in data
         .contracts
         .iter()
@@ -219,7 +184,6 @@ pub(crate) fn check_fn(db: &mut Db, id: FnId) -> InferenceResult {
         cx.in_contract = false;
     }
     if !cx.comptime {
-        // here we point at the first written type with an `f64`
         let written = data
             .params
             .iter()
@@ -243,8 +207,7 @@ pub(crate) fn check_fn(db: &mut Db, id: FnId) -> InferenceResult {
     }
     let diverges = cx.block(&data.body.root);
     let unit = cx.db.types.unit;
-    // `@ensures` is checked after the body, in its own scope, so only it
-    // sees `result`
+
     let ensures: Vec<_> = data
         .contracts
         .iter()
@@ -293,20 +256,15 @@ pub(crate) fn check_fn(db: &mut Db, id: FnId) -> InferenceResult {
     cx.finish()
 }
 
-/// an inference variable, unbound or bound to a type (maybe a variable)
 #[derive(Clone, Copy)]
 enum Var {
-    /// not solved yet. `int` is set when it can only be an integer type
     Unbound { int: bool },
-    /// solved
+
     Bound(TyId),
 }
 
-/// what a path denotes when it is not a value: a namespace, a type or a
-/// member of one
 #[derive(Clone, Copy, Debug)]
 enum Path {
-    /// a module or directory
     Namespace,
     Struct(StructId),
     Enum(EnumId),
@@ -314,83 +272,72 @@ enum Path {
     Fn(FnId),
     Const(ConstId),
     Variant(EnumId, u32),
-    /// a method used through its type (`Proto.of`)
+
     Method(FnId),
     Map(MapId),
-    /// a kernel struct or union, by BTF type id
+
     Kernel(u32),
     Protocol,
-    /// a constant generic parameter: its value and type
+
     Value(i128, TyId),
-    /// a path whose error is already reported
+
     Error,
 }
 
-/// the state of checking one body
 struct Infer<'a, 'p> {
     db: &'a mut Db<'p>,
-    /// the module of the function, where names are looked up
+
     module: ModuleId,
-    /// the name of the function, for messages
+
     name: &'p str,
     body: &'p Body,
     spans: &'p BodySpans,
-    /// the return type of the function
+
     ret: TyId,
-    /// where the return type is written, if it is
+
     ret_span: Option<Span>,
-    /// if the function is an eBPF program
+
     program: bool,
-    /// the program type, for a program
+
     program_kind: Option<crate::program::ProgramKind>,
-    /// if the function runs in the compiler (`comptime def`), where `f64` is
-    /// allowed
+
     comptime: bool,
-    /// `self` in a method without `@mut`, which cannot change it
+
     readonly_self: Option<LocalId>,
-    /// if we are checking a `comptime:` block of a run-time function
+
     in_comptime_block: bool,
-    /// variables of the `comptime:` blocks, constants for the code after them
+
     comptime_locals: HashSet<LocalId>,
-    /// names in scope, innermost block last, each block in declaration order
+
     scopes: Vec<Vec<(String, LocalId)>>,
     result: InferenceResult,
-    /// the inference variables, by number
+
     vars: Vec<Var>,
-    /// integer literals, range-checked once their type is known
+
     int_literals: Vec<(ExprId, i128)>,
-    /// negated expressions, whose type must end up signed
+
     negations: Vec<ExprId>,
-    /// number of loops around the current statement, for `break` and
-    /// `continue`
+
     loops: u32,
-    /// if we are in the argument of `print`, the only place for strings
+
     in_print: bool,
-    /// if we are in a contract or an invariant, the only places for
-    /// `is_some`, `is_none` and `value`
+
     in_contract: bool,
-    /// variables of ended blocks, to explain why they are not found
+
     ended: Vec<(String, Span)>,
-    /// `match` statements found exhaustive, for the return analysis
+
     exhaustive: HashSet<StmtId>,
-    /// variables already reported as impossible to infer. A variable is
-    /// shared by all expressions unified with it, so we report it once
+
     reported_vars: HashSet<u32>,
 }
 
 impl<'p> Infer<'_, 'p> {
-    // inference variables
-    // -------------------------
-
-    /// a new inference variable, an integer one when `int` is set
     fn var(&mut self, int: bool) -> TyId {
         let n = self.vars.len() as u32;
         self.vars.push(Var::Unbound { int });
         self.db.types.intern(TyKind::Var(n))
     }
 
-    /// following the bound variables at the top of a type. The result is a
-    /// variable only when unbound, inner variables may remain
     fn shallow(&self, ty: TyId) -> TyId {
         let mut ty = ty;
         while let TyKind::Var(v) = self.db.types.kind(ty) {
@@ -402,17 +349,10 @@ impl<'p> Infer<'_, 'p> {
         ty
     }
 
-    /// the kind of a type, after following the variables at its top
     fn kind(&self, ty: TyId) -> TyKind {
         self.db.types.kind(self.shallow(ty)).clone()
     }
 
-    /// unification of two types, returning if it succeeded. The caller
-    /// reports a failure.
-    ///
-    /// The error type unifies with anything. An integer variable unifies only
-    /// with an integer type or another variable, which becomes an integer one.
-    /// We never bind a variable to a type that contains it
     fn unify(&mut self, a: TyId, b: TyId) -> bool {
         let (a, b) = (self.shallow(a), self.shallow(b));
         if a == b {
@@ -452,8 +392,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// occurs check, because binding a variable to a type that contains it
-    /// would make an infinite type
     fn occurs(&self, var: u32, ty: TyId) -> bool {
         match self.kind(ty) {
             TyKind::Var(v) => v == var,
@@ -464,9 +402,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// replacing every variable by its binding. An unbound integer variable
-    /// is bound to `i64` for good, other unbound variables become the error
-    /// type
     fn zonk(&mut self, ty: TyId) -> TyId {
         let ty = self.shallow(ty);
         match self.db.types.kind(ty).clone() {
@@ -494,7 +429,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// an unbound, non-integer variable still in `ty`, if any
     fn unknown_var(&self, ty: TyId) -> Option<u32> {
         match self.kind(ty) {
             TyKind::Var(v) => match self.vars[v as usize] {
@@ -508,8 +442,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// showing a type in a message. An unbound integer variable is shown as
-    /// `{integer}` and any other as `_`
     fn show(&self, ty: TyId) -> String {
         let resolved = |v: u32| -> Option<String> {
             match self.vars[v as usize] {
@@ -521,9 +453,6 @@ impl<'p> Infer<'_, 'p> {
         self.db.types.display(self.db.package, ty, &resolved)
     }
 
-    /// finishing the body: resolving the types and reporting what had to
-    /// wait for them (variables that cannot be inferred, literals out of range,
-    /// negations of unsigned values)
     fn finish(mut self) -> InferenceResult {
         let ids: Vec<ExprId> = self.result.expr_types.iter().map(|(id, _)| id).collect();
         for id in ids {
@@ -531,11 +460,8 @@ impl<'p> Infer<'_, 'p> {
             if let Some(v) = self.unknown_var(ty)
                 && self.reported_vars.insert(v)
             {
-                // a variable is named and can be annotated, other expressions
-                // get their type from where they are used
                 let diag = match &self.body.exprs[id] {
                     Expr::Name(name) => {
-                        // an `Option` of unknown type is the usual case: `x = None`
                         let example = if self.show(ty) == "_?" { "u32?" } else { "T" };
                         Diagnostic::error(format!("cannot infer the type of `{name}`"))
                             .with_primary(self.span(id), "nothing here tells its type")
@@ -556,15 +482,12 @@ impl<'p> Infer<'_, 'p> {
             self.result.locals[id].ty = zonked;
         }
         for &(expr, value) in &self.int_literals {
-            // a negative literal of an unsigned type is reported as a
-            // negation below
             if let TyKind::Int(int) = *self.db.types.kind(self.result.expr_types[expr])
                 && !int.contains(value)
                 && (value >= 0 || int.signed())
             {
                 let span = self.spans.exprs[expr];
-                // a literal above `i128::MAX` was kept as `i128::MAX`: show
-                // the number as written
+
                 let shown = match self.body.exprs[expr] {
                     Expr::Int(written) if value == i128::MAX => written.to_string(),
                     _ => value.to_string(),
@@ -587,28 +510,19 @@ impl<'p> Infer<'_, 'p> {
         self.result
     }
 
-    // helper functions
-    // -------------------------
-
-    /// the span of an expression
     fn span(&self, expr: ExprId) -> Span {
         self.spans.exprs[expr]
     }
 
-    /// reporting a diagnostic, returning the error type for the expression
     fn error(&mut self, diagnostic: Diagnostic) -> TyId {
         self.db.diags.push(diagnostic);
         self.db.types.error
     }
 
-    /// reporting a type mismatch
     fn mismatch(&mut self, span: Span, expected: TyId, found: TyId) {
         self.mismatch_with(span, expected, found, None);
     }
 
-    /// reporting a type mismatch, with a label on what fixed the expected
-    /// type (a return type, a declaration). Between integers, or from a
-    /// `bool` to an integer, we suggest the conversion
     fn mismatch_with(
         &mut self,
         span: Span,
@@ -631,8 +545,6 @@ impl<'p> Infer<'_, 'p> {
         self.error(diag);
     }
 
-    /// a new local in the innermost scope. It hides any local with the same
-    /// name for the rest of the scope
     fn declare(&mut self, name: &Ident, ty: TyId) -> LocalId {
         let id = self.result.locals.alloc(Local {
             name: name.text.clone(),
@@ -649,8 +561,6 @@ impl<'p> Infer<'_, 'p> {
         id
     }
 
-    /// looking up a local: the latest one with that name, innermost scope
-    /// first
     fn lookup_local(&self, name: &str) -> Option<LocalId> {
         self.scopes
             .iter()
@@ -660,8 +570,6 @@ impl<'p> Infer<'_, 'p> {
             .map(|&(_, id)| id)
     }
 
-    /// running `f` in a new scope. Its names are remembered as ended when it
-    /// returns
     fn scoped<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         self.scopes.push(Vec::new());
         let result = f(self);
@@ -672,8 +580,6 @@ impl<'p> Infer<'_, 'p> {
         result
     }
 
-    /// if a type is, or can only become, an integer type. The error type
-    /// counts, so we do not report it again
     fn is_int(&self, ty: TyId) -> bool {
         match self.kind(ty) {
             TyKind::Int(_) | TyKind::Error => true,
@@ -682,11 +588,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    // paths
-    // -------------------------
-
-    /// the segments of `a.b.c` when its root is not a local, so it may be a
-    /// path to an item and not fields of a value
     fn expr_segments(&self, expr: ExprId) -> Option<Vec<Ident>> {
         match &self.body.exprs[expr] {
             Expr::Name(name) if self.lookup_local(name).is_none() => Some(vec![Ident {
@@ -702,10 +603,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// resolving a path that does not start with a local, reporting errors
-    /// in its members. `None` when the root names nothing (the caller reports
-    /// it) or the path goes into a value, as `CONST.x` (the caller checks it as
-    /// field accesses)
     fn resolve_path(&mut self, segments: &[Ident]) -> Option<Path> {
         match self.lookup_path(segments)? {
             Ok(path) => Some(path),
@@ -716,12 +613,9 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// [`Self::resolve_path`] without reporting, used to probe a path before
-    /// deciding how to check an expression
     fn lookup_path(&mut self, segments: &[Ident]) -> Option<Result<Path, Diagnostic>> {
         let package = self.db.package;
-        // a generic parameter of the instance being checked hides any item with
-        // the same name
+
         if let Some(first) = segments.first()
             && let Some(arg) = self.db.env_lookup(&first.text)
         {
@@ -758,8 +652,6 @@ impl<'p> Infer<'_, 'p> {
         self.member_path(path, &segments[..used], &segments[used..])
     }
 
-    /// resolving the members `segments` of `path`: variants and methods of
-    /// types. `prefix` is how `path` is written, for messages
     fn member_path(
         &mut self,
         mut path: Path,
@@ -815,7 +707,7 @@ impl<'p> Infer<'_, 'p> {
                         }
                     }
                 }
-                // only a prefix of the path is a module
+
                 Path::Namespace => {
                     let module: Vec<_> = prefix.iter().map(|s| s.text.as_str()).collect();
                     return Some(Err(not_found(
@@ -828,14 +720,13 @@ impl<'p> Infer<'_, 'p> {
                     )));
                 }
                 Path::Error => Path::Error,
-                // a member of a value (`CONST.x`) is a field access, not a path
+
                 _ => return None,
             };
         }
         Some(Ok(path))
     }
 
-    /// what a type stands for in an expression (`T(x)`, `T.zero()`)
     fn path_of_type(&self, ty: TyId) -> Path {
         match self.db.types.kind(ty) {
             TyKind::Int(int) => Path::Builtin(Builtin::Int(*int)),
@@ -846,12 +737,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// resolving `Generic[args]` in an expression to its instance. `None`
-    /// when the expression is not of that form or the item is not generic.
-    ///
-    /// An instance not in the package yet is requested from the `Db` and we
-    /// give `Path::Error`. The analysis runs again once it is added, and until
-    /// then its uses have the error type and report nothing
     fn instance_path(&mut self, expr: ExprId) -> Option<Path> {
         let Expr::Index { base, indices } = &self.body.exprs[expr] else {
             return None;
@@ -880,8 +765,6 @@ impl<'p> Infer<'_, 'p> {
         })
     }
 
-    /// a generic argument in an expression: a type (named or an instance) or
-    /// a constant expression
     fn generic_arg(&mut self, expr: ExprId) -> GenericArgValue {
         if let Some(path) = self.instance_path(expr) {
             return match path {
@@ -907,7 +790,7 @@ impl<'p> Infer<'_, 'p> {
                 Some(Ok(Path::Error)) => return GenericArgValue::Error,
                 _ => {}
             }
-            // an alias names a type too
+
             if let Some((Def::Item(Item::Alias(a)), used)) =
                 self.db
                     .scopes
@@ -931,11 +814,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// evaluating a constant expression (integer literals, constants,
-    /// constant generic parameters and operators) as `const` does. An
-    /// overflow, a division by zero or a bad shift is reported here and
-    /// gives `Err(true)`. `Err(false)` is an expression that is not a
-    /// constant, which the caller reports
     fn const_of(&mut self, expr: ExprId) -> Result<i128, bool> {
         let invalid = |cx: &mut Self, message: &str| {
             cx.error(
@@ -963,7 +841,7 @@ impl<'p> Infer<'_, 'p> {
                 match eval_binary(op, Value::Int(a), Value::Int(b)) {
                     Ok(Value::Int(v)) => Ok(v),
                     Ok(_) => Err(false),
-                    // the same error as in a `const`, as in "the divisor is 0"
+
                     Err(message) => {
                         let kinds = ("an integer", "an integer");
                         let span = self.span(expr);
@@ -986,8 +864,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// reporting a name that refers to nothing, saying when it was declared
-    /// in a block that has ended
     fn unresolved(&mut self, name: &str, span: Span) -> TyId {
         let mut diag = Diagnostic::error(format!("cannot find `{name}` in this scope"))
             .with_code(codes::UNRESOLVED_NAME)
@@ -1002,7 +878,6 @@ impl<'p> Infer<'_, 'p> {
         self.error(diag)
     }
 
-    /// reporting a path used as a value when it is something else
     fn not_a_value(&mut self, path: Path, span: Span) -> TyId {
         let (what, help) = match path {
             Path::Namespace => ("a module", "use one of its items"),
@@ -1026,17 +901,10 @@ impl<'p> Infer<'_, 'p> {
         self.error(diag)
     }
 
-    // statements
-    // -------------------------
-
-    /// checking a block in a new scope. Returns if it always diverges
-    /// (returns, breaks or continues)
     fn block(&mut self, block: &Block) -> bool {
         self.scoped(|cx| cx.stmts(block))
     }
 
-    /// checking the statements of a block in the current scope. Returns if
-    /// one of them always diverges
     fn stmts(&mut self, block: &Block) -> bool {
         let mut diverges = false;
         for &stmt in block {
@@ -1045,8 +913,6 @@ impl<'p> Infer<'_, 'p> {
         diverges
     }
 
-    /// checking a statement, returning if it always diverges. A loop never
-    /// does, because its body may not run at all
     fn stmt(&mut self, id: StmtId) -> bool {
         let span = self.spans.stmts[id];
         match &self.body.stmts[id] {
@@ -1077,8 +943,7 @@ impl<'p> Infer<'_, 'p> {
                     self.result.aug_operators.insert(id, method);
                     return false;
                 }
-                // same rules as `target op value`: the value has the type of the
-                // target, except the amount of a shift, which is any integer
+
                 if let BinaryOp::Shl | BinaryOp::Shr = op {
                     let amount = self.infer(*value, None);
                     if !self.is_int(amount) {
@@ -1087,8 +952,6 @@ impl<'p> Infer<'_, 'p> {
                 } else if self.operator_applies(*op, target_ty) {
                     self.check(*value, target_ty);
                 } else {
-                    // the target is the error, the value is not checked against it,
-                    // only unified to infer what it can
                     let value_ty = self.infer(*value, Some(target_ty));
                     self.unify(value_ty, target_ty);
                 }
@@ -1165,8 +1028,7 @@ impl<'p> Infer<'_, 'p> {
                 self.scoped(|cx| {
                     let local = cx.declare(binding, element);
                     cx.result.for_locals.insert(id, local);
-                    // an invariant holds at the start of each iteration, so it sees the
-                    // loop variable and what is before the loop, but nothing of the body
+
                     cx.in_contract = true;
                     for &invariant in invariants {
                         cx.check(invariant, cx.db.types.bool);
@@ -1212,8 +1074,7 @@ impl<'p> Infer<'_, 'p> {
                 if exhaustive {
                     self.exhaustive.insert(id);
                 }
-                // exhaustiveness does not count here: a non-exhaustive match is already
-                // reported, and this avoids a second error about a missing return
+
                 all_diverge && !arms.is_empty()
             }
             Stmt::Break | Stmt::Continue => {
@@ -1230,9 +1091,7 @@ impl<'p> Infer<'_, 'p> {
                 }
                 true
             }
-            // a `comptime:` block runs in the compiler. It has no scope of its own,
-            // because its variables are constants of the code after it. In a comptime
-            // function it is plain code
+
             Stmt::Comptime(block) if self.comptime => self.stmts(block),
             Stmt::Comptime(block) => {
                 let (comptime, inside, loops) = (self.comptime, self.in_comptime_block, self.loops);
@@ -1249,9 +1108,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// checking an assignment. To a name not in scope it declares a local,
-    /// typed by the annotation or by the value. Otherwise it is a store,
-    /// checked against the type of the place
     fn assign(
         &mut self,
         stmt: StmtId,
@@ -1266,8 +1122,7 @@ impl<'p> Infer<'_, 'p> {
                     .with_code(codes::BAD_ASSIGNMENT)
                     .with_primary(span, "add `= value`"),
             );
-            // the variable is still declared, with its written type, so its
-            // uses report nothing more
+
             if let Expr::Name(name) = &self.body.exprs[target]
                 && self.lookup_local(name).is_none()
             {
@@ -1322,8 +1177,7 @@ impl<'p> Infer<'_, 'p> {
                 self.result.res.insert(target, Res::Local(local));
                 let local_ty = self.result.locals[local].ty;
                 self.result.expr_types.insert(target, local_ty);
-                // a variable bound to a reference writes through it, so the value has
-                // the referenced type
+
                 let value_ty = self.strip_ref(local_ty);
                 let declared = self.result.locals[local].span;
                 self.check_with(
@@ -1372,8 +1226,6 @@ impl<'p> Infer<'_, 'p> {
                         declared
                     }
                     None => {
-                        // a reference is bound, not copied: the variable is the slot of the map
-                        // or the header in the packet
                         let found = self.infer_raw(value, None);
                         if self.shallow(found) == self.db.types.unit {
                             self.error(
@@ -1393,16 +1245,10 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// the type of an assignable expression, checking that it is one: a
-    /// local, or a field or element of a local or of a reference. The type is
-    /// the one of the stored value, without the reference. The value
-    /// assigned, if any, shows in the help of an element of a map
     fn place(&mut self, expr: ExprId, value: Option<ExprId>) -> TyId {
         let mut assignable = self.is_place(expr);
         let raw = self.infer_raw(expr, None);
-        // `map[i] = v` is an error on its own: the element is an `Option` of a
-        // reference, so we report it once here and give no type to check
-        // the value against
+
         if let Expr::Index { base, indices } = &self.body.exprs[expr]
             && let Some(&Res::Map(m)) = self.result.res.get(*base)
             && !self.db.types.is_error(raw)
@@ -1424,8 +1270,7 @@ impl<'p> Infer<'_, 'p> {
                     )),
             );
         }
-        // a field or element of a reference (`ctx.parse[H](0)?.x`) is always
-        // assignable, because the assignment writes through it
+
         if let Expr::Field { base, .. } | Expr::Index { base, .. } = self.body.exprs[expr]
             && let Some(&base_ty) = self.result.expr_types.get(base)
             && matches!(self.kind(base_ty), TyKind::Ref(_))
@@ -1453,8 +1298,6 @@ impl<'p> Infer<'_, 'p> {
         ty
     }
 
-    /// if an expression is `self`, or a part of it, in a method without
-    /// `@mut`
     fn changes_readonly_self(&self, expr: ExprId) -> bool {
         let mut root = expr;
         while let Expr::Field { base, .. } | Expr::Index { base, .. } = self.body.exprs[root] {
@@ -1466,7 +1309,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// reporting a change to `self` in a method without `@mut`
     fn readonly_self_error(&mut self, expr: ExprId) {
         self.error(
             Diagnostic::error("`self` cannot be changed in this method")
@@ -1476,11 +1318,6 @@ impl<'p> Infer<'_, 'p> {
         );
     }
 
-    /// the size of the format string of `print(s)`, as the code generator
-    /// builds it: the text with `%` doubled, `%lld` or `%llu` for an integer
-    /// or a `bool`, `%s` for bytes, then a newline if missing and a NUL. A
-    /// value whose type is still unknown counts as the shortest, so the code
-    /// generator reports it if it is too long after all
     fn print_format_size(&self, arg: ExprId) -> usize {
         let text = |t: &str| t.len() + t.matches('%').count();
         let mut size = 0;
@@ -1518,7 +1355,6 @@ impl<'p> Infer<'_, 'p> {
         size + usize::from(!ends_in_newline) + 1
     }
 
-    /// the text of a short expression, a name or an integer, for a help
     fn short_text(&self, expr: ExprId) -> Option<String> {
         match &self.body.exprs[expr] {
             Expr::Name(name) => Some(name.clone()),
@@ -1527,8 +1363,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// if an expression is a local, or a field or element of one. A missing
-    /// expression counts, because its error is already reported
     fn is_place(&self, expr: ExprId) -> bool {
         match &self.body.exprs[expr] {
             Expr::Name(name) => self.lookup_local(name).is_some(),
@@ -1540,9 +1374,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// checking the decorators of a loop and recording the bound of
-    /// `@bounded(N)` on a `while`. Run-time code needs it because the verifier
-    /// rejects a loop it cannot bound
     fn loop_decorators(
         &mut self,
         stmt: StmtId,
@@ -1567,8 +1398,7 @@ impl<'p> Infer<'_, 'p> {
             let name = decorator.name.to_string();
             match name.as_str() {
                 "unroll" | "no_unroll" if decorator.args.is_empty() => {}
-                // the condition is checked with the loop body, where its names are in
-                // scope. Here we only check its shape
+
                 "invariant" if decorator.args.len() == 1 && decorator.args[0].name.is_none() => {}
                 "invariant" => {
                     self.error(
@@ -1628,7 +1458,7 @@ impl<'p> Infer<'_, 'p> {
                 }
             }
         }
-        // comptime code needs no bound, the interpreter limits its steps
+
         if is_while && !bounded && !self.comptime {
             self.error(
                 Diagnostic::error("`while` loops need a bound")
@@ -1639,9 +1469,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// the element type of what a `for` iterates over: the integers of a
-    /// `range` or the elements of an array. `range` is not a value, so we
-    /// recognise its call here before inferring anything
     fn iterable(&mut self, iter: ExprId) -> TyId {
         if let Expr::Call { callee, args } = &self.body.exprs[iter]
             && let Some(segments) = self.expr_segments(*callee)
@@ -1679,19 +1506,10 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    // expressions
-    // -------------------------
-
-    /// checking an expression against an expected type, reporting a mismatch.
-    /// The type is also passed down as a hint, so a literal gets it with no
-    /// inference variable. When a reference is expected the expression is not
-    /// read
     fn check(&mut self, expr: ExprId, expected: TyId) {
         self.check_with(expr, expected, None);
     }
 
-    /// [`Self::check`], with a label on what fixed the expected type for a
-    /// mismatch
     fn check_with(&mut self, expr: ExprId, expected: TyId, because: Option<(Span, String)>) {
         let found = if matches!(self.kind(expected), TyKind::Ref(_)) {
             self.infer_raw(expr, Some(expected))
@@ -1703,8 +1521,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// the type of an expression whose value is used. A reference is read
-    /// (recorded in `derefs`) and we give the referenced type
     fn infer(&mut self, expr: ExprId, expected: Option<TyId>) -> TyId {
         let ty = self.infer_raw(expr, expected);
         if let TyKind::Ref(inner) = self.kind(ty) {
@@ -1714,15 +1530,12 @@ impl<'p> Infer<'_, 'p> {
         ty
     }
 
-    /// the type of an expression used as a place or bound to a name, keeping
-    /// references. The type is recorded in `expr_types`
     fn infer_raw(&mut self, expr: ExprId, expected: Option<TyId>) -> TyId {
         let ty = self.infer_inner(expr, expected);
         self.result.expr_types.insert(expr, ty);
         ty
     }
 
-    /// the referenced type of a reference, or the type itself
     fn strip_ref(&self, ty: TyId) -> TyId {
         match self.kind(ty) {
             TyKind::Ref(inner) => inner,
@@ -1730,8 +1543,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// the type of an expression before reading any reference. `expected` is
-    /// a hint, not a constraint: callers that need it unify afterwards
     fn infer_inner(&mut self, expr: ExprId, expected: Option<TyId>) -> TyId {
         let span = self.span(expr);
         match &self.body.exprs[expr] {
@@ -1755,8 +1566,6 @@ impl<'p> Infer<'_, 'p> {
             ),
             Expr::Str(_) => self.db.types.str,
             Expr::FStr(parts) => {
-                // a value interpolated in the string is not an argument of `print`, so
-                // a string there is an error
                 self.in_print = false;
                 for part in parts {
                     if let FStrPart::Expr(e) = part {
@@ -1809,7 +1618,7 @@ impl<'p> Infer<'_, 'p> {
                 {
                     return self.path_value(expr, path, span, expected);
                 }
-                // a member of an instance: `Maybe[u32].Nothing`
+
                 if let Some(path) = self.instance_path(*base) {
                     let path = match self.member_path(path, &[], std::slice::from_ref(name)) {
                         Some(Ok(path)) => path,
@@ -1859,9 +1668,7 @@ impl<'p> Infer<'_, 'p> {
                         }
                         if *op == UnaryOp::Neg {
                             self.negations.push(expr);
-                            // here we range-check `-128` as a whole, not
-                            // `128`, because the minimum of a signed type
-                            // has no positive counterpart
+
                             if let Expr::Int(_) = self.body.exprs[operand]
                                 && let Some(literal) =
                                     self.int_literals.iter_mut().find(|(e, _)| *e == operand)
@@ -1886,17 +1693,15 @@ impl<'p> Infer<'_, 'p> {
                     self.check(rhs, self.db.types.bool);
                     return self.db.types.bool;
                 }
-                // the expected `bool` of a comparison says nothing about its operands
+
                 let hint = if op.is_comparison() { None } else { expected };
                 let lhs_ty = self.infer(lhs, hint);
-                // an operator of a struct is a method (`__add__`), looked up on the
-                // type of the left operand
+
                 if let Some(method) = self.operator_method(lhs_ty, binary_method(op)) {
                     self.result.res.insert(expr, Res::Operator(method));
                     return self.operator_call(method, Some(rhs), span);
                 }
-                // the amount of a shift is an integer of any type, not necessarily the
-                // type of the shifted value
+
                 if let BinaryOp::Shl | BinaryOp::Shr = op {
                     let amount = self.infer(rhs, None);
                     if !self.is_int(amount) {
@@ -1910,8 +1715,6 @@ impl<'p> Infer<'_, 'p> {
                 if self.operator_applies(op, lhs_ty) {
                     self.check(rhs, lhs_ty);
                 } else {
-                    // the left operand is the error, the right one is not checked
-                    // against it, only unified to infer what it can (`o == None`)
                     let rhs_ty = self.infer(rhs, Some(lhs_ty));
                     self.unify(rhs_ty, lhs_ty);
                 }
@@ -1946,7 +1749,7 @@ impl<'p> Infer<'_, 'p> {
                 match self.kind(ty) {
                     TyKind::Option(element) => element,
                     TyKind::Error => ty,
-                    // an operand of unknown type becomes an `Option` of unknown type
+
                     TyKind::Var(_) => {
                         let element = self.var(false);
                         let option = self.db.types.option(element);
@@ -1999,8 +1802,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// the type of `[element] * count`: an array of `count` copies of a
-    /// value, `count` being a constant
     fn repeat(
         &mut self,
         expr: ExprId,
@@ -2042,15 +1843,13 @@ impl<'p> Infer<'_, 'p> {
                 .with_code(codes::CONST_EVAL),
             );
         };
-        // the element is evaluated once and copied into every slot. The
-        // `[element]` on the left is not inferred alone, it gets the array type
+
         self.result.res.insert(expr, Res::Repeat(len));
         let array = self.db.types.array(element_ty, len);
         self.result.expr_types.insert(self.lhs_of(expr), array);
         array
     }
 
-    /// the left operand of a binary expression
     fn lhs_of(&self, expr: ExprId) -> ExprId {
         match self.body.exprs[expr] {
             Expr::Binary { lhs, .. } => lhs,
@@ -2058,9 +1857,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// the enum of variant `i` named by `e`: `e` itself, or when `e` is
-    /// generic the instance given by the expected type. `None` when the
-    /// expected type does not tell the instance
     fn instance_variant(&mut self, e: EnumId, i: u32, expected: Option<TyId>) -> Option<EnumId> {
         if !self.db.is_template_enum(e) {
             return Some(e);
@@ -2079,8 +1875,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// reporting variant `i` of a generic enum whose instance cannot be
-    /// found, `label` saying why
     fn uninferred_enum(&mut self, e: EnumId, i: u32, span: Span, label: &str) -> TyId {
         let data = &self.db.package.enums[e];
         let (name, variant) = (&data.name.text, &data.variants[i as usize].name.text);
@@ -2092,8 +1886,6 @@ impl<'p> Infer<'_, 'p> {
         )
     }
 
-    /// the type of a variant of a generic enum built without generic
-    /// arguments, which we find from the values (`Maybe.Some(5)`)
     fn inferred_variant_call(
         &mut self,
         e: EnumId,
@@ -2127,8 +1919,7 @@ impl<'p> Infer<'_, 'p> {
         else {
             return self.db.types.error;
         };
-        // an instance not in the package yet exists in the next run of the
-        // analysis, until then the value has the error type
+
         let Some(Item::Enum(instance)) = self.db.instantiate(Item::Enum(e), instance_args) else {
             return self.db.types.error;
         };
@@ -2154,8 +1945,6 @@ impl<'p> Infer<'_, 'p> {
         self.db.types.intern(TyKind::Enum(instance))
     }
 
-    /// the type of a path used as a value: a constant, a constant generic
-    /// parameter or a variant without fields
     fn path_value(&mut self, expr: ExprId, path: Path, span: Span, expected: Option<TyId>) -> TyId {
         match path {
             Path::Value(v, ty) => {
@@ -2194,11 +1983,7 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// the type of `base.name` when it is not a path: a field of a struct,
-    /// or of a kernel struct through a `kptr` or a tracepoint context
     fn field(&mut self, expr: ExprId, base: ExprId, name: &Ident) -> TyId {
-        // a field of a referenced struct is read in place, the struct is not
-        // copied out, so the base is not marked as read
         let raw = self.infer_raw(base, None);
         let base_ty = self.strip_ref(raw);
         let package = self.db.package;
@@ -2261,9 +2046,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// the type of `base[indices]`: an element of an array or of an array
-    /// map. Here we also report a generic item with arguments used as a value
-    /// and a constant index past the end of an array
     fn index(&mut self, base: ExprId, indices: &[ExprId], span: Span) -> TyId {
         let base_path = self
             .expr_segments(base)
@@ -2280,7 +2062,7 @@ impl<'p> Infer<'_, 'p> {
             for &i in indices {
                 self.infer(i, None);
             }
-            // a name whose import failed, already reported
+
             if let Path::Error = path {
                 return self.db.types.error;
             }
@@ -2317,7 +2099,6 @@ impl<'p> Infer<'_, 'p> {
         }
         match self.kind(base_ty) {
             TyKind::Array(element, len) => {
-                // a literal, or a constant expression as `const` computes it
                 let constant = match self.body.exprs[*index] {
                     Expr::Int(i) => i128::try_from(i).ok(),
                     _ if self.is_int(index_ty) => self.const_of(*index).ok(),
@@ -2352,15 +2133,10 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// the type of a call. First we try the forms that are not plain paths,
-    /// in order: `kptr[T](address)`, `ctx.parse[H](offset)`, a static method of
-    /// an instance, an instance and a method call on a value. Otherwise the
-    /// callee is a path: a function, a struct, a variant or a builtin
     fn call(&mut self, expr: ExprId, callee: ExprId, args: &[Arg], expected: Option<TyId>) -> TyId {
         let span = self.span(expr);
         let package = self.db.package;
 
-        // `kptr[T](address)`: an address made a pointer to a kernel struct
         if let Expr::Index { base, indices } = &self.body.exprs[callee]
             && let Some(Ok(Path::Builtin(Builtin::KPtr))) =
                 self.expr_segments(*base).and_then(|s| self.lookup_path(&s))
@@ -2397,8 +2173,6 @@ impl<'p> Infer<'_, 'p> {
             return pointer;
         }
 
-        // `ctx.parse[Header](offset)` on a packet context. On the context of
-        // another kind of program we report it here
         if let Expr::Index { base, indices } = &self.body.exprs[callee]
             && let Expr::Field {
                 base: receiver,
@@ -2427,7 +2201,6 @@ impl<'p> Infer<'_, 'p> {
             }
         }
 
-        // a static method of an instance: `Vec[u8, 4].zero()`
         let mut instance_target = None;
         if let Expr::Field { base, name } = &self.body.exprs[callee]
             && let Some(path) = self.instance_path(*base)
@@ -2444,12 +2217,11 @@ impl<'p> Infer<'_, 'p> {
                 },
             );
         }
-        // an instance: `Vec[u8, 4](...)`, `relu[q8_8, 8](v)`
+
         if instance_target.is_none() {
             instance_target = self.instance_path(callee);
         }
 
-        // a method call on a value: `value.method(args)`
         if instance_target.is_none()
             && let Expr::Field { base, name } = &self.body.exprs[callee]
             && self
@@ -2462,8 +2234,7 @@ impl<'p> Infer<'_, 'p> {
             {
                 return self.map_method(*base, callee, m, name, args, span);
             }
-            // a reference receiver is marked as read, as the builtin methods below
-            // need. A method of the package takes it by reference and unmarks it
+
             let raw = self.infer_raw(*base, None);
             if matches!(self.kind(raw), TyKind::Ref(_)) {
                 self.result.derefs.insert(*base);
@@ -2525,8 +2296,7 @@ impl<'p> Infer<'_, 'p> {
                         ),
                 );
             }
-            // a method takes the receiver by reference. A `@mut` one changes it, so
-            // the receiver must be a variable, a part of one or a reference into a map
+
             self.result.derefs.remove(base);
             if package.fns[method]
                 .decorators
@@ -2568,7 +2338,6 @@ impl<'p> Infer<'_, 'p> {
                     return self.unresolved(&segments[0].text, self.span(callee));
                 }
                 None => {
-                    // `CONST.x(...)`: calling a member of a value, which is not a function
                     let ty = self.infer(callee, None);
                     self.skip_args(args);
                     return self.not_callable(ty, callee);
@@ -2593,8 +2362,7 @@ impl<'p> Infer<'_, 'p> {
                     let names: Vec<&str> = params.iter().map(|p| p.name.text.as_str()).collect();
                     names.join(", ")
                 };
-                // here the arguments of a generic struct or enum go on the
-                // type, `Ring[T, N].empty(...)`, those of the method after it
+
                 let owner = match data.owner {
                     Some(Owner::Struct(s)) => {
                         let owner = &package.structs[s];
@@ -2667,7 +2435,7 @@ impl<'p> Infer<'_, 'p> {
                             )),
                     );
                 }
-                // a helper has no body to run, it exists only in the kernel
+
                 if self.comptime
                     && package.fns[f]
                         .decorators
@@ -2752,7 +2520,7 @@ impl<'p> Infer<'_, 'p> {
             }
             Path::Builtin(builtin) => {
                 self.result.res.insert(callee, Res::Builtin(builtin));
-                // the name as written, for messages
+
                 let name = self
                     .expr_segments(callee)
                     .and_then(|s| s.last().map(|i| i.text.clone()))
@@ -2791,8 +2559,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// the type of a call of a map method, typed by the key and value types
-    /// of the map. A lookup gives a reference into the map, not a copy
     fn map_method(
         &mut self,
         base: ExprId,
@@ -2806,14 +2572,12 @@ impl<'p> Infer<'_, 'p> {
         let map_name = &package.maps[m].name.text;
         self.result.res.insert(base, Res::Map(m));
         let Some(info) = self.db.maps.get(m).copied() else {
-            // the map declaration has errors, already reported
             return self.skip_args(args);
         };
         let method = MapMethod::by_name(&name.text).filter(|method| method.applies_to(info.kind));
         let Some(method) = method else {
             self.skip_args(args);
-            // a first note lists the methods programs may call, a second one
-            // those only tests may call (E0417 is reported elsewhere)
+
             let quoted = |tests| -> Vec<String> {
                 MapMethod::names_for(info.kind, tests)
                     .iter()
@@ -2855,7 +2619,7 @@ impl<'p> Infer<'_, 'p> {
                 self.result.test_calls.push((span, "last"));
                 (vec![], self.db.types.option(info.value))
             }
-            // any context, we check which one after typing the argument below
+
             MapMethod::TailCall => {
                 let context = self.var(false);
                 let index = ("index".to_string(), self.db.types.int(IntTy::U32));
@@ -2885,8 +2649,6 @@ impl<'p> Infer<'_, 'p> {
         ret
     }
 
-    /// the type of a method call on a kernel pointer or on a kprobe or LSM
-    /// context. `None` when it is not one, so the caller keeps looking
     fn builtin_method(
         &mut self,
         callee: ExprId,
@@ -2903,8 +2665,7 @@ impl<'p> Infer<'_, 'p> {
             self.kind(base_ty),
             TyKind::Struct(s) if self.db.struct_contexts.get(s) == Some(&ContextKind::Lsm)
         );
-        // a kprobe reads its arguments from the registers of `pt_regs` (how
-        // many depends on the architecture), and an LSM hook from 12 words
+
         let max_args: i128 = if lsm {
             12
         } else {
@@ -2915,9 +2676,6 @@ impl<'p> Infer<'_, 'p> {
                 (Res::KPtrIsNull, self.db.types.bool)
             }
             (_, "ret") if kprobe && args.is_empty() => {
-                // the return value only exists after the probed function returns. Out
-                // of a program (in a function taking the context, which both kinds of
-                // program may call) it is allowed
                 use crate::program::ProgramKind;
                 if let Some(kind) = self.program_kind
                     && !matches!(kind, ProgramKind::Kretprobe | ProgramKind::Uretprobe)
@@ -2968,13 +2726,6 @@ impl<'p> Infer<'_, 'p> {
         Some(ty)
     }
 
-    /// the type of a field of a kernel struct, looking into anonymous
-    /// members, recording the access for relocation.
-    ///
-    /// Integers, enums, pointers and integer arrays of at most 256 bytes are
-    /// read. An embedded struct reached through a `kptr` is not: its address is
-    /// the value, as a kernel pointer. A pointer to anything but a struct or
-    /// union is an address, a `u64`
     fn kernel_field(
         &mut self,
         expr: ExprId,
@@ -3041,7 +2792,7 @@ impl<'p> Infer<'_, 'p> {
                     let kernel = self.db.kernel_ty(id);
                     (self.db.types.intern(TyKind::KPtr(kernel)), read)
                 }
-                // other pointers (to strings, to functions) are addresses
+
                 None => (self.db.types.int(IntTy::U64), read),
             },
             vigil_btf::Type::Array { element, len } => {
@@ -3112,7 +2863,6 @@ impl<'p> Infer<'_, 'p> {
         ty
     }
 
-    /// reporting a field of a kernel struct whose type cannot be read
     fn unsupported_field(&mut self, name: &Ident, ty: &str) -> TyId {
         self.error(
             Diagnostic::error(format!(
@@ -3127,8 +2877,6 @@ impl<'p> Infer<'_, 'p> {
         )
     }
 
-    /// the method of a struct for an operator, if it has one with a
-    /// signature
     fn operator_method(&self, ty: TyId, name: &str) -> Option<FnId> {
         let TyKind::Struct(s) = self.kind(ty) else {
             return None;
@@ -3141,8 +2889,6 @@ impl<'p> Infer<'_, 'p> {
             .find(|&m| package.fns[m].name.text == name && self.db.fn_sigs.get(m).is_some())
     }
 
-    /// the type of a call of an operator method, checking the other operand,
-    /// if any, against the parameter after `self`
     fn operator_call(&mut self, method: FnId, operand: Option<ExprId>, span: Span) -> TyId {
         let sig = self.db.fn_sigs[method].clone();
         match (operand, sig.call_params()) {
@@ -3169,7 +2915,6 @@ impl<'p> Infer<'_, 'p> {
         sig.ret
     }
 
-    /// if a type is the context of a packet program (XDP or TC)
     fn packet_context(&self, ty: TyId) -> bool {
         matches!(
             self.kind(ty),
@@ -3177,8 +2922,6 @@ impl<'p> Infer<'_, 'p> {
         )
     }
 
-    /// the type of `ctx.parse[Header](offset)`: a reference to the header at
-    /// `offset` bytes into the packet, or `None` when the packet is too short
     fn packet_parse(
         &mut self,
         callee: ExprId,
@@ -3225,8 +2968,6 @@ impl<'p> Infer<'_, 'p> {
         result
     }
 
-    /// the type of `map[index]` on an array map: an `Option` of a reference
-    /// to the slot
     fn map_index(&mut self, base: ExprId, m: MapId, indices: &[ExprId], span: Span) -> TyId {
         self.result.res.insert(base, Res::Map(m));
         let Some(info) = self.db.maps.get(m).copied() else {
@@ -3269,7 +3010,6 @@ impl<'p> Infer<'_, 'p> {
         self.db.types.option(value_ref)
     }
 
-    /// reporting a call of a value that is not a function
     fn not_callable(&mut self, ty: TyId, callee: ExprId) -> TyId {
         if self.db.types.is_error(ty) {
             return ty;
@@ -3282,8 +3022,6 @@ impl<'p> Infer<'_, 'p> {
         )
     }
 
-    /// checking the arguments of a call we cannot check as a whole, for the
-    /// errors inside them. Returns the error type
     fn skip_args(&mut self, args: &[Arg]) -> TyId {
         for arg in args {
             self.infer(arg.value, None);
@@ -3291,10 +3029,6 @@ impl<'p> Infer<'_, 'p> {
         self.db.types.error
     }
 
-    /// the type of a call of a generic function without generic arguments.
-    /// We find them by matching the written parameter types with the argument
-    /// types (`argmax(v)` with `v: Vector[i32, 3]`) and then check the call
-    /// against the instance
     fn inferred_generic_call(&mut self, f: FnId, callee: ExprId, args: &[Arg], span: Span) -> TyId {
         let package = self.db.package;
         let data = &package.fns[f];
@@ -3315,17 +3049,13 @@ impl<'p> Infer<'_, 'p> {
                 unknown = true;
                 self.unknown_argument(name);
             }
-            // arguments are inferred without a hint, so integer literals keep their
-            // variable: in `u32[N]` only `N` is bound, and the literals become `u32`
-            // when checked against the instance
+
             if let Some(ty) = param.and_then(|p| p.ty.as_ref()) {
                 self.bind_generic(data.module, ty, tys[i], &names, &mut bound);
             }
         }
         let name = &data.name.text;
         let Some(values) = bound.iter().cloned().collect::<Option<Vec<_>>>() else {
-            // an unknown argument is already reported, and may be the one
-            // that would tell the parameter
             if unknown {
                 return self.db.types.error;
             }
@@ -3350,8 +3080,7 @@ impl<'p> Infer<'_, 'p> {
         else {
             return self.db.types.error;
         };
-        // an instance not in the package yet exists in the next run of the
-        // analysis, until then the call has the error type
+
         let Some(Item::Fn(instance)) = self.db.instantiate(Item::Fn(f), instance_args) else {
             return self.db.types.error;
         };
@@ -3359,7 +3088,7 @@ impl<'p> Infer<'_, 'p> {
         let sig: FnSig = self.db.fn_sigs[instance].clone();
         let params = sig.call_params();
         let mut filled = vec![false; params.len()];
-        // where each parameter was given, for the same checks as `args_with`
+
         let mut given: Vec<Option<Span>> = vec![None; params.len()];
         let mut positional = true;
         for (i, arg) in args.iter().enumerate() {
@@ -3399,7 +3128,7 @@ impl<'p> Infer<'_, 'p> {
                         self.mismatch(self.span(arg.value), expected, tys[i]);
                     }
                 }
-                // reported above
+
                 None if arg.name.is_some() => {}
                 None => {
                     self.error(
@@ -3414,8 +3143,7 @@ impl<'p> Infer<'_, 'p> {
                 }
             }
         }
-        // missing parameters are found from what was filled, not from the
-        // number of arguments, which counts a repeated one twice
+
         let optional = self.optional_params(f);
         let unfilled = filled
             .iter()
@@ -3434,12 +3162,6 @@ impl<'p> Infer<'_, 'p> {
         sig.ret
     }
 
-    /// binding the generic parameters `names` that appear in `pattern`, the
-    /// written type of a parameter, from the argument type `ty`.
-    ///
-    /// The first binding of a parameter wins, a later one that disagrees shows
-    /// up as a mismatch against the instance. Nothing is bound where the type
-    /// does not have the shape of the pattern
     fn bind_generic(
         &mut self,
         module: ModuleId,
@@ -3452,8 +3174,7 @@ impl<'p> Infer<'_, 'p> {
             [segment] => names.iter().position(|n| *n == segment.text),
             _ => None,
         };
-        // a generic alias is matched as its body, with the written arguments in
-        // place of its parameters
+
         if let TypeRef::Path { path, args, .. } = pattern
             && !args.is_empty()
             && let Some((Def::Item(Item::Alias(a)), used)) =
@@ -3480,8 +3201,6 @@ impl<'p> Infer<'_, 'p> {
                 if let Some(i) = param_index(path)
                     && bound[i].is_none()
                 {
-                    // a type parameter bound only by literals is `i64`, so here we default
-                    // the integer variable now and not at the end
                     let ty = self.zonk(ty);
                     bound[i] = Some(GenericArgValue::Type(ty));
                 }
@@ -3495,7 +3214,6 @@ impl<'p> Infer<'_, 'p> {
                     _ => None,
                 };
                 let Some(generic) = generic else {
-                    // `T[N]`, written like a generic application, is an array
                     if let ([length], TyKind::Array(element_ty, n)) =
                         (args.as_slice(), self.kind(ty))
                     {
@@ -3540,7 +3258,7 @@ impl<'p> Infer<'_, 'p> {
                             let inner_ty = self.db.types.from_key(&key);
                             self.bind_generic(module, inner, inner_ty, names, bound);
                         }
-                        // a constant parameter, written like a type
+
                         (
                             TypeArgRef::Type(TypeRef::Path { path, args, .. }),
                             InstanceArg::Const(v),
@@ -3582,8 +3300,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// which parameters, apart from `self`, a call may leave out: the ones
-    /// with a default value
     fn optional_params(&self, f: FnId) -> Vec<bool> {
         self.db.package.fns[f]
             .params
@@ -3593,8 +3309,6 @@ impl<'p> Infer<'_, 'p> {
             .collect()
     }
 
-    /// checking the arguments of a call with no default parameters. `what`
-    /// names the callee in messages
     fn args(
         &mut self,
         span: Span,
@@ -3606,12 +3320,6 @@ impl<'p> Infer<'_, 'p> {
         self.args_with(span, params, &[], args, what, declared);
     }
 
-    /// checking the arguments of a call: positional ones by position, then
-    /// keyword ones by name. `optional` says which parameters have a default,
-    /// and `what` names the callee (the fields of a `"variant"` have no names).
-    /// `declared` is the name of the callee where it is declared, if it has
-    /// one. An argument matching no parameter is still inferred, for its
-    /// errors
     fn args_with(
         &mut self,
         span: Span,
@@ -3708,7 +3416,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// reporting an argument named after no parameter
     fn unknown_argument(&mut self, name: &Ident) {
         self.error(
             Diagnostic::error(format!("unknown argument `{}`", name.text))
@@ -3717,7 +3424,6 @@ impl<'p> Infer<'_, 'p> {
         );
     }
 
-    /// reporting the parameters a call of `declared` leaves without a value
     fn missing_arguments(&mut self, span: Span, missing: &[&str], declared: Option<&Ident>) {
         let names: Vec<_> = missing.iter().map(|n| format!("`{n}`")).collect();
         let message = match names.as_slice() {
@@ -3734,7 +3440,6 @@ impl<'p> Infer<'_, 'p> {
         self.error(diag);
     }
 
-    /// the type of a call of a builtin, written `name`
     fn builtin_call(
         &mut self,
         builtin: Builtin,
@@ -3936,8 +3641,7 @@ impl<'p> Infer<'_, 'p> {
                     return self.db.types.error;
                 }
                 let target = args[0].value;
-                // the program is named, not evaluated. A function is not a value, so
-                // the name gets the unit type and is not inferred
+
                 self.result.expr_types.insert(target, self.db.types.unit);
                 let program = self
                     .expr_segments(target)
@@ -4053,8 +3757,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// checking a value in a format string: an integer, a `bool` or a byte
-    /// string (`bytes[N]`, printed up to its first NUL)
     fn printable(&mut self, expr: ExprId) {
         let ty = self.infer(expr, None);
         let bytes = match self.kind(ty) {
@@ -4073,9 +3775,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// the type of `lhs op rhs` when both sides have type `ty`, checking that
-    /// the operator applies. `/` is only for `f64` and `//` only for integers.
-    /// `==` and `!=` apply to integers, `bool`, and enums without variant fields
     fn binary_result(&mut self, op: BinaryOp, ty: TyId, span: Span, operand: Span) -> TyId {
         use BinaryOp::*;
         if self.kind(ty) == TyKind::Float {
@@ -4118,8 +3817,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// if `==` and `!=` apply to a type: integers, `bool`, and enums without
-    /// variant fields
     fn comparable(&self, ty: TyId) -> bool {
         match self.kind(ty) {
             TyKind::Int(_) | TyKind::Bool | TyKind::Error => true,
@@ -4128,9 +3825,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// if [`Self::binary_result`] accepts operands of type `ty` for `op`, or
-    /// the type is not known yet. When it does not, the other operand is not
-    /// checked against `ty`, which would report the same mistake twice
     fn operator_applies(&self, op: BinaryOp, ty: TyId) -> bool {
         use BinaryOp::*;
         match self.kind(ty) {
@@ -4141,12 +3835,10 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// if a type is an integer or not known yet
     fn int_or_unknown(&self, ty: TyId) -> bool {
         matches!(self.kind(ty), TyKind::Var(_) | TyKind::Error) || self.is_int(ty)
     }
 
-    /// reporting an `f64` in run-time code
     fn float_error(&mut self, span: Span) -> TyId {
         self.error(
             Diagnostic::error("floating-point numbers are only allowed in comptime code")
@@ -4158,8 +3850,6 @@ impl<'p> Infer<'_, 'p> {
         )
     }
 
-    /// reporting an operator on a type it does not apply to, unless the type
-    /// is already an error
     fn bad_operand(&mut self, op: &str, ty: TyId, span: Span) -> TyId {
         if self.db.types.is_error(ty) {
             return ty;
@@ -4173,7 +3863,7 @@ impl<'p> Infer<'_, 'p> {
         let mut diag = Diagnostic::error(format!("`{op}` cannot be applied to `{found}`"))
             .with_code(codes::BAD_OPERAND)
             .with_primary(span, label);
-        // a struct gets operators from methods
+
         if let TyKind::Struct(_) = self.kind(ty)
             && let Some(method) = operator_method_name(op)
         {
@@ -4189,13 +3879,6 @@ impl<'p> Infer<'_, 'p> {
         self.error(diag)
     }
 
-    // patterns
-    // -------------------------
-
-    /// checking a pattern against its type, binding its names in the current
-    /// scope. `in_or` is set inside an alternative of `|`, where a name cannot
-    /// be bound, because it would have no value when another alternative
-    /// matches
     fn pat(&mut self, id: PatId, expected: TyId, in_or: bool) {
         let span = self.spans.pats[id];
         match &self.body.pats[id] {
@@ -4208,9 +3891,7 @@ impl<'p> Infer<'_, 'p> {
                             .with_primary(span, "use a separate `case`"),
                     );
                 }
-                // a bare name binds, as in Python, even when a constant with that name
-                // is in scope. It matches everything, which is rarely wanted, so we report
-                // it
+
                 if let Some(Def::Item(Item::Const(_))) =
                     self.db.scopes.lookup(self.module, &name.text)
                 {
@@ -4269,7 +3950,6 @@ impl<'p> Infer<'_, 'p> {
                     self.pat_mismatch(span, expected, &format!("a `{name}`"));
                 }
                 Some(Path::Variant(e, i)) => {
-                    // a variant of a generic enum is the one of the matched instance
                     let e = self.instance_variant(e, i, Some(expected)).unwrap_or(e);
                     self.result.pat_res.insert(id, Res::Variant(e, i));
                     let enum_ty = self.db.types.intern(TyKind::Enum(e));
@@ -4381,7 +4061,6 @@ impl<'p> Infer<'_, 'p> {
         }
     }
 
-    /// reporting a pattern that cannot match the expected type
     fn pat_mismatch(&mut self, span: Span, expected: TyId, found: &str) {
         let expected = self.show(expected);
         self.error(
@@ -4391,16 +4070,6 @@ impl<'p> Infer<'_, 'p> {
         );
     }
 
-    // exhaustiveness
-    // -------------------------
-
-    /// checking if the arms cover every value of `ty`, reporting when they do
-    /// not and warning about arms that never match.
-    ///
-    /// Only the outermost constructor is analysed: a variant is covered when
-    /// all its fields are irrefutable, and an arm with a guard covers nothing.
-    /// A type without constructors (an integer, a struct) is covered only by a
-    /// wildcard or a name
     fn exhaustiveness(&mut self, ty: TyId, arms: &[MatchArm], span: Span) -> bool {
         let package = self.db.package;
         let constructors: Option<Vec<String>> = match self.kind(ty) {
@@ -4426,7 +4095,7 @@ impl<'p> Infer<'_, 'p> {
         };
         let total = constructors.as_ref().map_or(0, Vec::len);
         let mut covered = vec![false; total];
-        // the pattern of the arm that matches every value, once there is one
+
         let mut all: Option<Span> = None;
         for arm in arms {
             let coverage = self.coverage(arm.pat);
@@ -4488,9 +4157,6 @@ impl<'p> Infer<'_, 'p> {
         false
     }
 
-    /// what a pattern covers: everything, or the indices of constructors
-    /// (variants, `None`/`Some`, `False`/`True`). A constructor with refutable
-    /// fields covers nothing
     fn coverage(&self, pat: PatId) -> (bool, Vec<usize>) {
         match &self.body.pats[pat] {
             Pat::Wild | Pat::Bind(_) | Pat::Missing => (true, Vec::new()),
@@ -4539,8 +4205,6 @@ impl<'p> Infer<'_, 'p> {
     }
 }
 
-/// the method name of a binary operator on structs, as in Python. `and`
-/// and `or` have none, they cannot be overloaded
 fn binary_method(op: BinaryOp) -> &'static str {
     match op {
         BinaryOp::Add => "__add__",
@@ -4564,8 +4228,6 @@ fn binary_method(op: BinaryOp) -> &'static str {
     }
 }
 
-/// the method that gives a struct the operator written `op`, if any. `-`
-/// is both `__sub__` and `__neg__`, so it gives none
 fn operator_method_name(op: &str) -> Option<&'static str> {
     Some(match op {
         "~" => "__invert__",
@@ -4589,7 +4251,6 @@ fn operator_method_name(op: &str) -> Option<&'static str> {
     })
 }
 
-/// how a unary operator is written
 fn op_symbol(op: UnaryOp) -> &'static str {
     match op {
         UnaryOp::Not => "not",

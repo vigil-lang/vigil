@@ -1,8 +1,5 @@
-//! this module builds the object of an analyzed project with clang and
-//! checks each program against the limits of the target kernels: length,
-//! stack, depth of calls and tail calls. `vigil build` reports the errors;
-//! the language server also shows the measures of each program
-//! ([`ProgramStats`]) above it.
+//! Builds a project with clang and checks its programs against the kernel
+//! limits.
 
 use vigil_codegen_llvm::clang::Clang;
 use vigil_codegen_llvm::cost::Cost;
@@ -13,31 +10,27 @@ use vigil_target::Limits;
 
 use crate::Project;
 
-/// what a program of a built object measures, with the limits it is
-/// checked against
 #[derive(Clone, Debug)]
 pub struct ProgramStats {
     pub program: ProgramDesc,
-    /// its length in instructions (`lddw` counts as two)
+
     pub insns: usize,
-    /// the bytes of stack of its deepest chain of calls
+
     pub stack: usize,
-    /// the most frames in a chain of calls, its own included
+
     pub depth: usize,
-    /// the instructions the verifier processes, as bounds
+
     pub cost: Cost,
-    /// its code
+
     pub code: Vec<u8>,
 }
 
-/// a built object and the measures of its programs, in their order
 pub struct Checked {
     pub built: Built,
     pub stats: Vec<ProgramStats>,
     pub limits: Limits,
 }
 
-/// the error when clang is missing
 pub fn missing_clang(err: String) -> Diagnostic {
     Diagnostic::error("clang is needed to build eBPF objects")
         .with_code(codes::TOOLCHAIN)
@@ -49,8 +42,6 @@ pub fn missing_clang(err: String) -> Diagnostic {
         ))
 }
 
-/// building the object of a package with clang, with the errors of the
-/// generator or of clang in `diags`
 pub fn build_object(
     analysis: &Analysis,
     sources: &SourceMap,
@@ -95,15 +86,6 @@ pub fn build_object(
     }
 }
 
-/// building the object of a project and checking its programs against the
-/// limits of its kernels, with every error in `diags`. The object and the
-/// measures are given even when a program exceeds a limit; `None` only
-/// when nothing could be built.
-///
-/// The length, stack and calls are checked here, so that the error points
-/// to the program and not to the verifier. The instructions the verifier
-/// processes (1 million at most) are only known when loading; `cost`
-/// bounds them.
 pub fn build_checked(
     project: &Project,
     analysis: &Analysis,
@@ -173,9 +155,7 @@ pub fn build_checked(
             code,
         });
     }
-    // the stages of a program split by `stage()` are a chain of tail calls,
-    // one before each later stage. Tail calls through the user's own
-    // `ProgArray` maps are chosen at run time, so we cannot count them here.
+
     for (program, tail_calls) in vigil_codegen_llvm::stage_chains(&built.output.programs) {
         if tail_calls > limits.max_tail_calls {
             diags.push(

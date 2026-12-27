@@ -1,13 +1,10 @@
-//! the project of a `.vg` file is found from any form of its path, run from
-//! the project root, from `src/` or from elsewhere
+//! Tests that the project of a .vg file is found from any form of its path.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use vigil_codegen_llvm::clang::Clang;
 
-/// a fresh project whose `main` imports `util`, so a check of `main.vg`
-/// alone (as a lone file) fails
 fn project(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("vigil-root-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -57,8 +54,6 @@ fn finds_the_project_of_a_relative_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// a file outside any project is still a lone module, and its missing
-/// import is an error
 #[test]
 fn a_file_outside_a_project_is_alone() {
     let dir = project("lone");
@@ -72,8 +67,6 @@ fn a_file_outside_a_project_is_alone() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// a missing BTF is named once, in the message: the note gives only the
-/// reason
 #[test]
 fn a_missing_btf_is_named_once() {
     let dir = project("btf");
@@ -95,7 +88,6 @@ fn a_missing_btf_is_named_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `build` names a project as `check` does, and a lone file by its path
 #[test]
 fn build_names_the_project() {
     if Clang::discover().is_err() {

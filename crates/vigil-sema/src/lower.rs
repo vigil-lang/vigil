@@ -1,6 +1,4 @@
-//! this module lowers the typed AST of one file to the HIR, without
-//! resolving names. It also desugars `elif` chains, tuple assignments and
-//! format strings, and reports the errors that need only the syntax.
+//! Lowers the typed AST of one file to the HIR, without resolving names.
 
 use rowan::TextRange;
 use vigil_diagnostics::{Diagnostic, Diagnostics, FileId, Span, codes};
@@ -9,8 +7,6 @@ use vigil_syntax::{SyntaxKind, SyntaxToken};
 
 use crate::hir::*;
 
-/// the main function of the module: lowering the items of one file into
-/// `package`, as the module `module`
 pub(crate) fn lower_module(
     package: &mut Package,
     module: ModuleId,
@@ -30,19 +26,16 @@ pub(crate) fn lower_module(
     }
 }
 
-/// the state of lowering one file
 struct Ctx<'a> {
     package: &'a mut Package,
     module: ModuleId,
     file: FileId,
-    /// added to every text offset. It is non-zero inside a format string,
-    /// because each interpolation is parsed alone, from offset 0.
+
     offset: u32,
     diags: &'a mut Diagnostics,
 }
 
 impl Ctx<'_> {
-    /// the span in the file of a range of the text being lowered
     fn span(&self, range: TextRange) -> Span {
         let start = u32::from(range.start()) + self.offset;
         let end = u32::from(range.end()) + self.offset;
@@ -53,11 +46,6 @@ impl Ctx<'_> {
         self.span(node.syntax().text_range())
     }
 
-    /// reporting `a < b < c`, a comparison whose left operand is a comparison
-    /// without parentheses. Python would read it as `a < b and b < c`, and
-    /// the type checker as `(a < b) < c`, so we reject it here, where the
-    /// parentheses are still visible, with one error instead of two type
-    /// errors. It returns true when reported
     fn chained_comparison(&mut self, b: &ast::BinExpr) -> bool {
         let op = |b: &ast::BinExpr| b.op().and_then(|t| binary_op(t.kind()));
         let Some(outer) = op(b).filter(|op| op.is_comparison()) else {
@@ -71,8 +59,7 @@ impl Ctx<'_> {
         };
         let text =
             |e: Option<ast::Expr>| e.map(|e| e.syntax().text().to_string().trim().to_string());
-        // a longer chain `a < b < c < d` gets the general help, the precise
-        // one would be long
+
         let longer = matches!(lhs.lhs(), Some(ast::Expr::BinExpr(e)) if op(&e).is_some_and(|op| op.is_comparison()));
         let help = match (text(lhs.lhs()), text(lhs.rhs()), text(b.rhs())) {
             (Some(first), Some(middle), Some(last)) if !longer => format!(
@@ -94,8 +81,6 @@ impl Ctx<'_> {
         self.span(token.text_range())
     }
 
-    /// the identifier of a name. A missing name is an empty identifier at
-    /// `fallback`, so later errors have somewhere to point.
     fn ident(&self, name: Option<ast::Name>, fallback: Span) -> Ident {
         match name.and_then(|n| n.ident()) {
             Some(token) => Ident {
@@ -123,10 +108,6 @@ impl Ctx<'_> {
         }
     }
 
-    // items
-    // -------------------------
-
-    /// lowering a top-level item and recording it in the module
     fn item(&mut self, item: &ast::Item) {
         let span = self.node_span(item);
         match item {
@@ -177,8 +158,6 @@ impl Ctx<'_> {
             .collect()
     }
 
-    /// lowering a protocol. We keep only the method signatures, without
-    /// bodies and without counting `self` as a parameter.
     fn protocol(&mut self, def: &ast::ProtocolDef, span: Span) {
         let generic_params = self.generic_params(def.generic_params());
         let methods = def
@@ -213,8 +192,6 @@ impl Ctx<'_> {
         self.push(Item::Protocol(id));
     }
 
-    /// lowering a `map` or `event` declaration, which takes no decorator.
-    /// A kind that is not a plain path becomes an empty path.
     fn map_decl(&mut self, decl: &impl MapLike, is_event: bool, span: Span) {
         for d in decl.decorators() {
             self.diags.push(
@@ -262,7 +239,6 @@ impl Ctx<'_> {
         self.push(Item::Map(id));
     }
 
-    /// recording an item in the module being lowered
     fn push(&mut self, item: Item) {
         self.package.modules[self.module].items.push(item);
     }
@@ -294,8 +270,6 @@ impl Ctx<'_> {
         self.package.modules[self.module].imports.push(hir);
     }
 
-    /// reporting decorators on an enum. A struct keeps its decorators
-    /// (`@context`, `@network_order`), checked with the signatures.
     fn owner_checks(&mut self, def: &impl OwnerDef, keeps_decorators: bool) {
         if keeps_decorators {
             return;
@@ -309,8 +283,6 @@ impl Ctx<'_> {
         }
     }
 
-    /// lowering a struct with its fields and methods. We allocate the struct
-    /// first, so its methods can name it as their owner.
     fn struct_def(&mut self, def: &ast::StructDef, span: Span) {
         self.owner_checks(def, true);
         let decorators = def.decorators().map(|d| self.decorator(&d)).collect();
@@ -354,7 +326,6 @@ impl Ctx<'_> {
         self.push(Item::Struct(id));
     }
 
-    /// lowering an enum with its variants and methods
     fn enum_def(&mut self, def: &ast::EnumDef, span: Span) {
         self.owner_checks(def, false);
         let generic_params = self.generic_params(def.generic_params());
@@ -399,7 +370,6 @@ impl Ctx<'_> {
         self.push(Item::Enum(id));
     }
 
-    /// lowering a function or method, with its body and contracts
     fn fn_def(&mut self, f: &ast::FnDef, owner: Option<Owner>) -> FnId {
         let span = self.node_span(f);
         let name = self.ident(f.name(), span);
@@ -429,9 +399,7 @@ impl Ctx<'_> {
             if let Some(block) = f.body() {
                 body_root(&mut lowerer, &block);
             }
-            // contract expressions go in the body, to be typed with it. A
-            // contract without exactly one positional argument is skipped
-            // here and reported when checking decorators.
+
             for d in f.decorators() {
                 let kind = match d.path().map(|p| p.syntax().text().to_string()).as_deref() {
                     Some("requires") => ContractKind::Requires,
@@ -463,7 +431,6 @@ impl Ctx<'_> {
         })
     }
 
-    /// lowering a decorator, with its arguments as constant expressions
     fn decorator(&mut self, d: &ast::Decorator) -> Decorator {
         let span = self.node_span(d);
         let name = d.path().map_or(
@@ -485,10 +452,6 @@ impl Ctx<'_> {
         Decorator { name, args, span }
     }
 
-    // types and constant expressions
-    // -------------------------
-
-    /// a type as written
     fn type_ref(&mut self, ty: &ast::Type) -> TypeRef {
         let span = self.node_span(ty);
         match ty {
@@ -527,8 +490,6 @@ impl Ctx<'_> {
         }
     }
 
-    /// an expression as a constant expression. Anything else becomes
-    /// [`ConstExpr::Invalid`], reported only if something evaluates it.
     fn const_expr(&mut self, expr: Option<ast::Expr>) -> ConstExpr {
         let Some(expr) = expr else {
             return ConstExpr::Missing;
@@ -593,7 +554,6 @@ impl Ctx<'_> {
         }
     }
 
-    /// the path of `a.b.c`, if the expression has only names and fields
     fn expr_path(&self, expr: &ast::Expr) -> Option<PathRef> {
         match expr {
             ast::Expr::NameExpr(n) => {
@@ -613,7 +573,6 @@ impl Ctx<'_> {
         }
     }
 
-    /// the value of an integer literal, reporting one too large for 128 bits
     fn int(&mut self, token: &SyntaxToken) -> Option<u128> {
         let value = parse_int(token.text());
         if value.is_none() {
@@ -627,7 +586,6 @@ impl Ctx<'_> {
     }
 }
 
-/// the prefix operator of a token
 fn unary_op(kind: SyntaxKind) -> Option<UnaryOp> {
     Some(match kind {
         SyntaxKind::NOT_KW => UnaryOp::Not,
@@ -637,7 +595,6 @@ fn unary_op(kind: SyntaxKind) -> Option<UnaryOp> {
     })
 }
 
-/// the infix operator of a token
 fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
     use SyntaxKind::*;
     Some(match kind {
@@ -664,7 +621,6 @@ fn binary_op(kind: SyntaxKind) -> Option<BinaryOp> {
     })
 }
 
-/// the binary operator of an augmented assignment, `+` for `+=`
 fn aug_op(kind: SyntaxKind) -> Option<BinaryOp> {
     use SyntaxKind::*;
     Some(match kind {
@@ -683,8 +639,6 @@ fn aug_op(kind: SyntaxKind) -> Option<BinaryOp> {
     })
 }
 
-/// the value of an integer literal (`42`, `0xFF`, `0b1010`, `0o17`, with `_`
-/// anywhere), or `None` if it has no digits or does not fit in 128 bits
 pub(crate) fn parse_int(text: &str) -> Option<u128> {
     let text = text.replace('_', "");
     let (digits, radix) = match text.get(..2) {
@@ -699,8 +653,6 @@ pub(crate) fn parse_int(text: &str) -> Option<u128> {
     u128::from_str_radix(digits, radix).ok()
 }
 
-/// the value of a string literal, without quotes and with escapes applied.
-/// An unknown escape gives the character after the backslash.
 fn unescape(token: &str) -> String {
     let inner = &token[1..token.len().saturating_sub(1).max(1)];
     let mut out = String::new();
@@ -722,23 +674,17 @@ fn unescape(token: &str) -> String {
     out
 }
 
-// bodies
-// -------------------------
-
-/// the state of lowering one body: the file context and the node arenas
 struct BodyLowerer<'a, 'b> {
     cx: &'a mut Ctx<'b>,
     body: &'a mut Body,
     spans: &'a mut BodySpans,
 }
 
-/// lowering the block of a function as the root of its body
 fn body_root(l: &mut BodyLowerer, block: &ast::Block) {
     l.body.root = l.block(Some(block.clone()));
 }
 
 impl BodyLowerer<'_, '_> {
-    /// adding an expression to the body, with its span
     fn alloc_expr(&mut self, expr: Expr, span: Span) -> ExprId {
         let id = self.body.exprs.alloc(expr);
         self.spans.exprs.insert(id, span);
@@ -757,8 +703,6 @@ impl BodyLowerer<'_, '_> {
         id
     }
 
-    /// lowering the statements of a block. It is not a plain map because a
-    /// tuple assignment becomes several statements.
     fn block(&mut self, block: Option<ast::Block>) -> Block {
         let mut out = Vec::new();
         for stmt in block.into_iter().flat_map(|b| b.stmts()) {
@@ -775,10 +719,6 @@ impl BodyLowerer<'_, '_> {
         out
     }
 
-    /// lowering `a, b = b, a`. We compute every value into a hidden variable
-    /// before assigning any target, and declare targets not defined yet.
-    /// The hidden names `tuple.N.i` have dots, so they never clash with
-    /// source names. `N` is the number of statements so far.
     fn tuple_assign(&mut self, s: &ast::AssignStmt, out: &mut Vec<StmtId>) {
         let span = self.cx.node_span(s);
         let elements = |e: Option<ast::Expr>| -> Vec<ast::Expr> {
@@ -841,7 +781,6 @@ impl BodyLowerer<'_, '_> {
         }
     }
 
-    /// lowering one statement
     fn stmt(&mut self, stmt: &ast::Stmt) -> StmtId {
         let span = self.cx.node_span(stmt);
         let hir = match stmt {
@@ -866,8 +805,7 @@ impl BodyLowerer<'_, '_> {
             ast::Stmt::IfStmt(s) => {
                 let cond = self.expr(s.condition(), span);
                 let then = self.block(s.then_block());
-                // `elif`s become nested `if`s, built from the last one up,
-                // so the `else` of each one is the next `if`
+
                 let mut otherwise = s.else_clause().map(|e| self.block(e.block()));
                 let elifs: Vec<_> = s.elifs().collect();
                 for elif in elifs.iter().rev() {
@@ -925,8 +863,6 @@ impl BodyLowerer<'_, '_> {
         self.alloc_stmt(hir, span)
     }
 
-    /// the expressions of the `@invariant(e)` decorators of a loop.
-    /// `fallback` is the span of a missing one.
     fn invariants(
         &mut self,
         decorators: impl Iterator<Item = ast::Decorator>,
@@ -945,7 +881,6 @@ impl BodyLowerer<'_, '_> {
         out
     }
 
-    /// lowering an expression. `fallback` is the span of a missing one.
     fn expr(&mut self, expr: Option<ast::Expr>, fallback: Span) -> ExprId {
         let Some(expr) = expr else {
             return self.alloc_expr(Expr::Missing, fallback);
@@ -964,9 +899,7 @@ impl BodyLowerer<'_, '_> {
             ast::Expr::ArrayExpr(a) => {
                 Expr::Array(a.elements().map(|e| self.expr(Some(e), span)).collect())
             }
-            // the parser builds a tuple only on the sides of a plain `=`,
-            // which [`Self::block`] lowers apart. Here we get one only after a
-            // syntax error (`a, b: T = ...`), already reported
+
             ast::Expr::TupleExpr(_) => Expr::Missing,
             ast::Expr::PrefixExpr(p) => match p.op().and_then(|t| unary_op(t.kind())) {
                 Some(op) => Expr::Unary {
@@ -1012,7 +945,6 @@ impl BodyLowerer<'_, '_> {
         self.alloc_expr(hir, span)
     }
 
-    /// the expression of a literal token
     fn literal(&mut self, token: &SyntaxToken) -> Expr {
         match token.kind() {
             SyntaxKind::INT => self.cx.int(token).map_or(Expr::Missing, Expr::Int),
@@ -1027,12 +959,10 @@ impl BodyLowerer<'_, '_> {
         }
     }
 
-    /// the parts of `f"a {x} b"`: text and interpolated expressions. `{{`
-    /// and `}}` are literal braces, and an unmatched brace is reported.
     fn fstring(&mut self, token: &SyntaxToken) -> Expr {
         let text = token.text();
         let start = u32::from(token.text_range().start()) + self.cx.offset;
-        // skipping `f` and the quotes
+
         let content = &text[2..text.len() - 1];
         let content_start = start + 2;
         let at = |cx: &Ctx, from: usize, to: usize| {
@@ -1087,7 +1017,7 @@ impl BodyLowerer<'_, '_> {
                     );
                     i += 1;
                 }
-                // escapes, as in a plain string
+
                 b'\\' if i + 1 < bytes.len() => {
                     let c = content[i + 1..].chars().next().unwrap();
                     literal.push(match c {
@@ -1112,9 +1042,6 @@ impl BodyLowerer<'_, '_> {
         Expr::FStr(parts)
     }
 
-    /// the expression of an interpolation, parsed from its own text, which
-    /// starts at `offset` in the file. `braces` is the span of the whole
-    /// `{...}`, used for an empty one.
     fn interpolation(&mut self, source: &str, offset: u32, braces: Span) -> ExprId {
         let parse = vigil_syntax::parse_expr(source);
         let saved = std::mem::replace(&mut self.cx.offset, offset);
@@ -1124,8 +1051,7 @@ impl BodyLowerer<'_, '_> {
                 .message
                 .replace("the end of the file", "the end of the interpolation");
             let mut diag = error.to_diagnostic(self.cx.file);
-            // the parser located the error in the interpolation text, so we
-            // move it to its place in the file
+
             diag.labels[0].span = self.cx.span(error.range);
             self.cx.diags.push(diag);
         }
@@ -1134,8 +1060,6 @@ impl BodyLowerer<'_, '_> {
         id
     }
 
-    /// lowering a pattern. `fallback` is the span of a missing one, and a
-    /// literal pattern is recognized by its text.
     fn pat(&mut self, pat: Option<ast::Pattern>, fallback: Span) -> PatId {
         let Some(pat) = pat else {
             return self.alloc_pat(Pat::Missing, fallback);

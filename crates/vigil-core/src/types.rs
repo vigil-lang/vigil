@@ -1,14 +1,7 @@
-//! this module implements the type checker of Core, case for case the one
-//! of the Lean formalization (`typeOf`, `checkStmt`, `check`). Only programs
-//! that pass [`check`] are covered by the type safety theorem `run_safe`.
+//! The type checker of Core.
 
 use crate::{Expr, IntTy, Program, Stmt, Ty, UnOp};
 
-/// the type of `e` given the types of the locals, `None` if ill typed
-///
-/// an array is not a value: a [`Expr::Var`] naming one is ill typed, only
-/// [`Expr::Index`] reads it. An array index can have any integer type, but
-/// a packet offset must be a `u32`.
 pub fn type_of(locals: &[Ty], e: &Expr) -> Option<Ty> {
     let int = |t: IntTy| Some(Ty::Int { t });
     match e {
@@ -48,15 +41,10 @@ pub fn type_of(locals: &[Ty], e: &Expr) -> Option<Ty> {
     }
 }
 
-/// is this an integer type?
 fn is_int(t: &Option<Ty>) -> bool {
     matches!(t, Some(Ty::Int { .. }))
 }
 
-/// checking a statement, given the types of the locals
-///
-/// only a scalar can be assigned, and only a value of its own type. There
-/// are no implicit conversions, a [`Expr::Cast`] is always explicit.
 pub fn check_stmt(locals: &[Ty], s: &Stmt) -> bool {
     match s {
         Stmt::Skip | Stmt::Ret { .. } => true,
@@ -86,7 +74,6 @@ pub fn check_stmt(locals: &[Ty], s: &Stmt) -> bool {
     }
 }
 
-/// checking a whole program
 pub fn check(p: &Program) -> bool {
     check_stmt(&p.locals, &p.body)
 }
@@ -123,8 +110,6 @@ mod tests {
         }
     }
 
-    // in Vigil the shift amount can have another type than the value, in
-    // Core it can't, so the exporter converts it
     #[test]
     fn shift_operands_have_the_type_of_the_shift() {
         assert!(check(&shl(U16, U16)));

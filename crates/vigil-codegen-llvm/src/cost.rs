@@ -1,31 +1,18 @@
-//! this module bounds the work of the verifier: how many instructions it
-//! processes for a program (`processed N insns` in its log), computed from
-//! the instructions alone by [`estimate`].
-//!
-//! The verifier walks at least one path from the entry to an `exit`, so the
-//! shortest path is a lower bound. With no cycles and no calls into other
-//! code, walking every path without pruning gives an upper bound. Loops,
-//! BPF-to-BPF calls and `bpf_loop` callbacks leave the upper bound unknown.
+//! Bounds on the instructions the verifier processes, computed from the code.
 
 use std::collections::{HashMap, VecDeque};
 
 use crate::disasm::{Insn, decode};
 
-/// the number of the helper `bpf_loop`
 const BPF_LOOP: i64 = 181;
 
-/// how many instructions the verifier processes for a program
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cost {
-    /// at least
     pub lower: u64,
-    /// at most, when known
+
     pub upper: Option<u64>,
 }
 
-/// the bounds on the work of the verifier for the code of a program (see
-/// the module header). An `lddw` is one node of the graph, as for the
-/// verifier, and jumps go from slots to instructions.
 pub fn estimate(code: &[u8]) -> Cost {
     let insns = decode(code);
     if insns.is_empty() {
@@ -64,9 +51,6 @@ pub fn estimate(code: &[u8]) -> Cost {
     }
 }
 
-/// checking if the verifier walks code outside the program at `insn`: a
-/// BPF-to-BPF call, the address of a function (a callback), or a call of
-/// `bpf_loop`
 fn calls_other_code(insn: &Insn) -> bool {
     let call = insn.opcode == 0x85;
     (call && insn.src == 1)
@@ -74,9 +58,6 @@ fn calls_other_code(insn: &Insn) -> bool {
         || (insn.is_lddw() && insn.src == 4)
 }
 
-/// the number of instructions on the shortest path from the first one to
-/// an `exit`, or 0 if there is none. Breadth-first, because every
-/// instruction weighs one.
 fn shortest(successors: &[Vec<usize>]) -> u64 {
     let mut depth = vec![u64::MAX; successors.len()];
     let mut queue = VecDeque::from([0]);
@@ -95,13 +76,7 @@ fn shortest(successors: &[Vec<usize>]) -> u64 {
     0
 }
 
-/// the sum of the lengths of the paths from the first instruction, or
-/// `None` when there is a cycle. It saturates at `u64::MAX`, because the
-/// number of paths can be exponential.
 fn paths(successors: &[Vec<usize>]) -> Option<u64> {
-    // depth-first, with an explicit stack of instructions and the next
-    // successor to visit. A successor still on the stack is a back edge, so
-    // a cycle.
     #[derive(Clone, Copy, PartialEq)]
     enum Mark {
         New,
@@ -110,8 +85,7 @@ fn paths(successors: &[Vec<usize>]) -> Option<u64> {
     }
     let n = successors.len();
     let mut mark = vec![Mark::New; n];
-    // for each instruction, the number of paths from it and their total
-    // length, known once it is done
+
     let mut count = vec![0u64; n];
     let mut length = vec![0u64; n];
     let mut stack = vec![(0, 0)];
@@ -139,8 +113,7 @@ fn paths(successors: &[Vec<usize>]) -> Option<u64> {
                 count[i] = count[i].saturating_add(count[s]);
                 length[i] = length[i].saturating_add(length[s]);
             }
-            // this instruction is on every path from it, so it adds one to
-            // the length of each
+
             length[i] = length[i].saturating_add(count[i]);
         }
     }
@@ -172,10 +145,9 @@ mod tests {
 
     #[test]
     fn bounds_both_sides_of_a_branch() {
-        // 0: if r1 == 0 goto +2; 1: r0 = 0; 2: r0 = 0; 3: exit
         let branch = [0x15, 0x01, 2, 0, 0, 0, 0, 0];
         let cost = estimate(&code(&[branch, MOV0, MOV0, EXIT]));
-        // the short path is 0, 3 and the long one 0, 1, 2, 3
+
         assert_eq!(
             cost,
             Cost {
@@ -187,7 +159,6 @@ mod tests {
 
     #[test]
     fn loops_have_no_upper_bound() {
-        // 0: r0 = 0; 1: if r1 != 0 goto -2; 2: exit
         let back = [0x55, 0x01, 0xfe, 0xff, 0, 0, 0, 0];
         let cost = estimate(&code(&[MOV0, back, EXIT]));
         assert_eq!(

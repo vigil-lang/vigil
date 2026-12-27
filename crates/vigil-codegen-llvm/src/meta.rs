@@ -1,14 +1,5 @@
-//! this module builds the metadata of the generated module: debug info,
-//! CO-RE relocations, alias tags and loop hints. [`Meta`] numbers the nodes
-//! while functions are generated and [`Meta::write`] prints them at the
-//! end. A node that refers to itself, or to a later node, is reserved first
-//! and filled in later.
-//!
-//! The source text goes in the `DIFile`s because the BPF backend turns the
-//! debug info into BTF line info, and the verifier prints those lines in its
-//! log. A field of a kernel struct is read at an offset the loader relocates
-//! (CO-RE). The relocation global's name depends on every member accessed,
-//! so code refers to a placeholder until [`Meta::finish_kernel`].
+//! The metadata of the generated module: debug info, CO-RE relocations, alias
+//! tags and loop hints.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
@@ -16,51 +7,44 @@ use std::fmt::Write;
 use vigil_btf::Btf;
 use vigil_diagnostics::{FileId, SourceMap, Span};
 
-/// a field access in a kernel struct (CO-RE), see [`Meta::kernel_access`]
 struct KernelAccess {
-    /// the BTF id of the struct or union
     composite: u32,
-    /// the BTF index of the member at each step
+
     path: Vec<u32>,
-    /// the byte offset of the field in the kernel we build against
+
     offset: u32,
 }
 
-/// the metadata of a module being generated
 pub(crate) struct Meta<'a> {
     sources: &'a SourceMap,
     btf: Option<&'a Btf>,
     kernel_accesses: Vec<KernelAccess>,
-    /// the members accessed in each kernel struct or union. We describe only
-    /// those, which is all the loader needs to relocate.
+
     kernel_members: HashMap<u32, BTreeSet<u32>>,
-    /// the node of each kernel type described, `None` for `void`
+
     kernel_nodes: HashMap<u32, Option<usize>>,
-    /// the last sequence number of `llvm.bpf.passthrough`
+
     passthroughs: u32,
-    /// the last number given by [`Meta::unique`]
+
     unique: u32,
-    /// the nodes, `!0` first
+
     nodes: Vec<String>,
-    /// the `DIFile` of each source file
+
     files: HashMap<FileId, usize>,
-    /// the offsets where the lines of each source file start
+
     lines: HashMap<FileId, Vec<usize>>,
-    /// the shared `DILocation` of each scope, line and column
+
     locations: HashMap<(usize, u32, u32), usize>,
-    /// the compile unit, once there is a function
+
     unit: Option<usize>,
-    /// the node listing the global variables of the unit (the maps), filled
-    /// by [`Meta::write`], and those variables
+
     globals_node: Option<usize>,
     globals: Vec<usize>,
-    /// the subroutine types of internal functions, programs and callbacks,
-    /// each made once
+
     internal_type: Option<usize>,
     program_type: Option<usize>,
     callback_type: Option<usize>,
-    /// the alias tags: memory that may be in the packet, and memory that
-    /// never is (see `Layout::packet_free`)
+
     tbaa: Option<(usize, usize)>,
 }
 
@@ -88,12 +72,6 @@ impl<'a> Meta<'a> {
         }
     }
 
-    /// the alias tag of a load or store: with `packet`, for memory that may
-    /// be in the packet, otherwise for memory that never is
-    ///
-    /// The two are siblings under one root, so LLVM takes accesses with
-    /// different tags as different memory. An access without a tag may be
-    /// to any memory, which is what we leave when we cannot tell.
     pub fn tbaa(&mut self, packet: bool) -> usize {
         let (in_packet, elsewhere) = *self.tbaa.get_or_insert_with(|| {
             let nodes = &mut self.nodes;
@@ -117,13 +95,10 @@ impl<'a> Meta<'a> {
         self.nodes.len() - 1
     }
 
-    /// a node to fill later, for one that refers to itself or to a later
-    /// node
     fn reserve(&mut self) -> usize {
         self.add(String::new())
     }
 
-    /// the `DIFile` of a source file, with its text embedded
     fn file(&mut self, file: FileId) -> usize {
         if let Some(&id) = self.files.get(&file) {
             return id;
@@ -139,9 +114,6 @@ impl<'a> Meta<'a> {
         id
     }
 
-    /// the compile unit, made with the file of the first function. The list
-    /// of its globals is reserved here and filled by [`Meta::write`], when
-    /// every map is known.
     fn unit(&mut self, file: FileId) -> usize {
         if let Some(unit) = self.unit {
             return unit;
@@ -157,13 +129,6 @@ impl<'a> Meta<'a> {
         unit
     }
 
-    /// the debug info of a map in `.maps`, as libbpf declares them, or
-    /// `None` before any function (no compile unit yet)
-    ///
-    /// It is a struct of pointers to arrays whose lengths are the values of
-    /// `fields` (`__uint(type, BPF_MAP_TYPE_HASH)` is `int (*type)[1]`), and
-    /// clang turns it into the BTF loaders read. The returned node is the
-    /// one to attach to the global.
     pub fn map_definition(&mut self, name: &str, fields: &[(&str, u64)]) -> Option<usize> {
         let unit = self.unit?;
         let int = self.add("!DIBasicType(name: \"int\", size: 32, encoding: DW_ATE_signed)".into());
@@ -203,9 +168,6 @@ impl<'a> Meta<'a> {
         Some(expression)
     }
 
-    /// line and column, both from 1, of the start of a span. The column
-    /// counts bytes. The line starts of a file are found once, on its first
-    /// span.
     pub fn line_col(&mut self, span: Span) -> (u32, u32) {
         let sources = self.sources;
         let starts = self.lines.entry(span.file).or_insert_with(|| {
@@ -220,11 +182,6 @@ impl<'a> Meta<'a> {
         (line as u32, column as u32)
     }
 
-    /// the subprogram of a function defined at `span`
-    ///
-    /// A program gets the signature `long (void *ctx)` for its BTF function
-    /// info. An internal function is always inlined, so it gets an empty
-    /// one: there is no function left in the object to describe.
     pub fn subprogram(&mut self, name: &str, span: Span, program: bool) -> usize {
         let ty = if program {
             match self.program_type {
@@ -261,9 +218,6 @@ impl<'a> Meta<'a> {
         self.subprogram_of_type(name, span, ty, program, params)
     }
 
-    /// a subprogram of a given type, with its parameters named. The kernel
-    /// requires the names in the BTF of program functions: aya fills in
-    /// missing ones, libbpf does not.
     fn subprogram_of_type(
         &mut self,
         name: &str,
@@ -309,7 +263,6 @@ impl<'a> Meta<'a> {
         id
     }
 
-    /// the debug type of a parameter
     fn param_type(&mut self, kind: ParamTy) -> usize {
         match kind {
             ParamTy::Long => {
@@ -320,8 +273,6 @@ impl<'a> Meta<'a> {
         }
     }
 
-    /// the `DILocation` of the start of a span in a scope, one node per
-    /// scope, line and column
     pub fn location(&mut self, scope: usize, span: Span) -> usize {
         let (line, column) = self.line_col(span);
         if let Some(&id) = self.locations.get(&(scope, line, column)) {
@@ -334,8 +285,6 @@ impl<'a> Meta<'a> {
         id
     }
 
-    /// loop metadata asking for full unrolling. Distinct and self-referring,
-    /// as LLVM requires of loop IDs.
     pub fn unroll(&mut self) -> usize {
         let full = self.add("!{!\"llvm.loop.unroll.full\"}".into());
         let id = self.reserve();
@@ -343,7 +292,6 @@ impl<'a> Meta<'a> {
         id
     }
 
-    /// loop metadata forbidding unrolling
     pub fn no_unroll(&mut self) -> usize {
         let disable = self.add("!{!\"llvm.loop.unroll.disable\"}".into());
         let id = self.reserve();
@@ -351,15 +299,11 @@ impl<'a> Meta<'a> {
         id
     }
 
-    /// a number for names that must be unique in the module
     pub fn unique(&mut self) -> u32 {
         self.unique += 1;
         self.unique
     }
 
-    /// the subprogram of a `bpf_loop` callback, `long (long index, void
-    /// *ctx)`. Unlike an internal function, a callback stays a function of
-    /// the object, so its BTF describes it.
     pub fn callback_subprogram(&mut self, name: &str, span: Span) -> usize {
         let ty = match self.callback_type {
             Some(ty) => ty,
@@ -384,16 +328,11 @@ impl<'a> Meta<'a> {
         )
     }
 
-    /// a new sequence number for `llvm.bpf.passthrough`, which keeps
-    /// optimizations from merging or moving what it guards
     pub fn passthrough(&mut self) -> u32 {
         self.passthroughs += 1;
         self.passthroughs
     }
 
-    /// the name of the global holding the offset of a field of a kernel
-    /// struct, recording the access. It is a placeholder until
-    /// [`Self::finish_kernel`] knows every member accessed.
     pub fn kernel_access(&mut self, composite: u32, path: &[u32], offset: u32) -> String {
         let index = match self
             .kernel_accesses
@@ -430,14 +369,6 @@ impl<'a> Meta<'a> {
         format!("@\"vigil.core.{index}\"")
     }
 
-    /// the definitions of the relocation globals, and each placeholder with
-    /// the name that replaces it. It also describes the kernel types
-    /// accessed.
-    ///
-    /// A global is named like `@"llvm.task_struct:0:2400$0:85"`: the struct,
-    /// the relocation kind (0, the byte offset of a field), the offset in
-    /// the kernel we build against, and the access path, as positions among
-    /// the members described.
     pub fn finish_kernel(&mut self) -> (String, Vec<(String, String)>) {
         let Some(btf) = self.btf else {
             return (String::new(), Vec::new());
@@ -482,12 +413,6 @@ impl<'a> Meta<'a> {
         (globals, replacements)
     }
 
-    /// the debug info of a kernel type, `None` for `void` and for what is
-    /// not described
-    ///
-    /// Typedefs and qualifiers are resolved away, a forward declaration
-    /// stands for its complete type, and an enum is an unsigned integer of
-    /// its size. A struct or union lists only the members accessed.
     fn kernel_node(&mut self, id: u32) -> Option<usize> {
         let btf = self.btf?;
         let id = btf.resolve(id);
@@ -519,8 +444,6 @@ impl<'a> Meta<'a> {
                 size * 8
             ))),
             vigil_btf::Type::Ptr(target) => {
-                // reserved and recorded first, because the pointed type may
-                // lead back to this pointer
                 let node = self.reserve();
                 self.kernel_nodes.insert(id, Some(node));
                 let base = self
@@ -599,7 +522,6 @@ impl<'a> Meta<'a> {
         node
     }
 
-    /// writing the named metadata and every node, at the end of the module
     pub fn write(&self, out: &mut String) {
         let flags_dwarf = self.nodes.len();
         let flags_debug = flags_dwarf + 1;
@@ -618,7 +540,7 @@ impl<'a> Meta<'a> {
             }
             let _ = writeln!(out, "!{id} = {node}");
         }
-        // DWARF 5, the version with the sources embedded in the files
+
         let _ = writeln!(
             out,
             "!{flags_dwarf} = !{{i32 7, !\"Dwarf Version\", i32 5}}"
@@ -630,8 +552,6 @@ impl<'a> Meta<'a> {
     }
 }
 
-/// escaping a string for LLVM metadata and IR: printable ASCII other than
-/// `"` and `\` stays, every other byte becomes `\XX`
 pub(crate) fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
@@ -664,11 +584,9 @@ mod tests {
     }
 }
 
-/// the types of parameters in the debug info
 #[derive(Clone, Copy)]
 enum ParamTy {
-    /// `long`
     Long,
-    /// `void *`
+
     Pointer,
 }

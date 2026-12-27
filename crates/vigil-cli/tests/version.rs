@@ -1,5 +1,4 @@
-//! `vigil --version` prints the name of the compiler and its version, and
-//! `vigil` without a command is an error, not a version or a help
+//! Tests of vigil --version and of vigil without a command.
 
 use std::process::{Command, Output};
 

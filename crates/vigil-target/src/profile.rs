@@ -1,38 +1,28 @@
-//! this module defines target profiles: the targeted kernels, the features
-//! code may use and the verifier limits. A program must load on every
-//! targeted kernel, so features and limits come from the oldest one (see
-//! [`Profile::baseline`]). Adding a newer kernel never enables a feature.
+//! Target profiles: the kernel features and verifier limits of a project.
 
 use std::fmt;
 
 use crate::arch::Arch;
 use crate::version::KernelVersion;
 
-/// the oldest kernel we generate code for. We need bounded loops (5.3) to
-/// compile `for` loops without unrolling
 pub const MIN_SUPPORTED: KernelVersion = KernelVersion::new(5, 3);
 
-/// a kernel feature that changes what we may generate
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Feature {
-    /// back edges, accepted when the loop is bounded
     BoundedLoops,
-    /// `BPF_MAP_TYPE_RINGBUF` and its helpers
+
     RingBuf,
-    /// `bpf_probe_read_kernel` and its user and string variants
+
     ProbeReadKernel,
-    /// calls of kernel functions (kfuncs)
+
     Kfuncs,
-    /// the `bpf_loop` helper, whose callback is verified once, not once per
-    /// iteration
+
     BpfLoop,
-    /// CPU version 4 instructions (`-mcpu=v4`): sign extension, sign
-    /// extending loads, signed division
+
     CpuV4,
 }
 
 impl Feature {
-    /// all features, in the order the kernel got them
     pub const ALL: [Feature; 6] = [
         Feature::BoundedLoops,
         Feature::ProbeReadKernel,
@@ -42,7 +32,6 @@ impl Feature {
         Feature::CpuV4,
     ];
 
-    /// the first kernel with the feature
     pub const fn since(self) -> KernelVersion {
         match self {
             Feature::BoundedLoops => KernelVersion::new(5, 3),
@@ -54,21 +43,16 @@ impl Feature {
         }
     }
 
-    /// the feature a helper belongs to, when the helper is newer than
-    /// [`MIN_SUPPORTED`]. Older helpers are in every kernel we support
     pub const fn of_helper(number: u32) -> Option<Feature> {
         match number {
-            // `bpf_probe_read_user`, `bpf_probe_read_kernel` and their
-            // string variants
             112..=115 => Some(Feature::ProbeReadKernel),
-            // `bpf_ringbuf_output` to `bpf_ringbuf_query`
+
             130..=134 => Some(Feature::RingBuf),
             181 => Some(Feature::BpfLoop),
             _ => None,
         }
     }
 
-    /// the name used in diagnostics
     pub const fn name(self) -> &'static str {
         match self {
             Feature::BoundedLoops => "bounded-loops",
@@ -87,27 +71,17 @@ impl fmt::Display for Feature {
     }
 }
 
-/// the verifier limits on the programs of a profile
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// the most instructions in a program, its length (`lddw` counts as
-    /// two): `BPF_COMPLEXITY_LIMIT_INSNS` when privileged, `BPF_MAXINSNS`
-    /// otherwise. The verifier also stops after processing 1 million
-    /// instructions, which only loading can tell.
     pub max_insns: u32,
-    /// the stack of a chain of calls, all its frames together, in bytes
+
     pub stack_bytes: u32,
-    /// the most frames in a chain of BPF-to-BPF calls and callbacks, the
-    /// program's own included (`MAX_CALL_FRAMES`)
+
     pub max_call_depth: u32,
-    /// the longest chain of tail calls (`MAX_TAIL_CALL_CNT`)
+
     pub max_tail_calls: u32,
 }
 
-/// the targeted kernels, the privilege and the architecture
-///
-/// Invariant, kept by [`Profile::new`]: the kernel list is sorted, without
-/// duplicates, not empty, and nothing in it is older than [`MIN_SUPPORTED`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Profile {
     kernels: Vec<KernelVersion>,
@@ -116,9 +90,6 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// creating a profile for the host architecture, sorting and
-    /// deduplicating the kernels. `None` if the list is empty or has a
-    /// kernel older than [`MIN_SUPPORTED`]
     pub fn new(mut kernels: Vec<KernelVersion>, privileged: bool) -> Option<Self> {
         kernels.sort();
         kernels.dedup();
@@ -132,8 +103,6 @@ impl Profile {
         }
     }
 
-    /// the profile of a lone `.vg` file: Linux 6.1, privileged, host
-    /// architecture
     pub fn default_profile() -> Self {
         Profile {
             kernels: vec![KernelVersion::new(6, 1)],
@@ -142,17 +111,14 @@ impl Profile {
         }
     }
 
-    /// the same profile for another architecture
     pub fn with_arch(self, arch: Arch) -> Self {
         Profile { arch, ..self }
     }
 
-    /// the target architecture, the host one by default
     pub fn arch(&self) -> Arch {
         self.arch
     }
 
-    /// the targeted kernels, oldest first
     pub fn kernels(&self) -> &[KernelVersion] {
         &self.kernels
     }
@@ -161,33 +127,24 @@ impl Profile {
         self.privileged
     }
 
-    /// the oldest targeted kernel, which decides features and limits. Here
-    /// is safe to index because the list is sorted and never empty.
     pub fn baseline(&self) -> KernelVersion {
         self.kernels[0]
     }
 
-    /// checking if every targeted kernel has the feature
     pub fn supports(&self, feature: Feature) -> bool {
         self.baseline() >= feature.since()
     }
 
-    /// the features of every targeted kernel, in the order of
-    /// [`Feature::ALL`]
     pub fn features(&self) -> impl Iterator<Item = Feature> + '_ {
         Feature::ALL.into_iter().filter(|&f| self.supports(f))
     }
 
-    /// the verifier limits of the baseline kernel
     pub fn limits(&self) -> Limits {
         Limits {
-            // since 5.2 a privileged program may have one million
-            // instructions. Unprivileged ones keep the old 4096. We never see
-            // older kernels because `MIN_SUPPORTED` is 5.3.
             max_insns: if self.privileged { 1_000_000 } else { 4096 },
             stack_bytes: 512,
             max_call_depth: 8,
-            // `MAX_TAIL_CALL_CNT` went from 32 to 33 in 5.17
+
             max_tail_calls: if self.baseline() >= KernelVersion::new(5, 17) {
                 33
             } else {
@@ -197,7 +154,6 @@ impl Profile {
     }
 }
 
-/// the kernels separated by commas, then `(unprivileged)` if so
 impl fmt::Display for Profile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let names: Vec<_> = self.kernels.iter().map(ToString::to_string).collect();

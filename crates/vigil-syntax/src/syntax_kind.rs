@@ -1,40 +1,25 @@
-//! this module defines the kinds of tokens and nodes, and the `rowan`
-//! language [`VigilLanguage`] that gives the tree types [`SyntaxNode`],
-//! [`SyntaxToken`] and [`SyntaxElement`].
+//! The kinds of tokens and nodes, and the rowan language of the syntax trees.
 
 use logos::Logos;
 
-/// the kinds of tokens and nodes of the concrete syntax tree. Token kinds
-/// carry their `logos` patterns. Layout tokens come from the layout pass,
-/// and contextual keywords (`protocol`, `map`, `event`, `type`) are lexed as
-/// `IDENT` and get their kind from the parser only where they start an item.
-///
-/// The order of the variants matters, because some functions test ranges of
-/// discriminants: tokens come before `ERROR_TOKEN` and nodes after it,
-/// keywords go from `AND_KW` to `TYPE_KW`, augmented assignments from
-/// `PLUS_EQ` to `SHR_EQ`, and `__LAST` is last. A new kind goes in its range
 #[derive(Logos, Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
 #[allow(non_camel_case_types)]
 pub enum SyntaxKind {
-    // trivia
     #[regex(r"[ \t\r]+")]
     WHITESPACE,
     #[regex(r"#[^\n]*", allow_greedy = true)]
     COMMENT,
-    /// a raw line break. The layout pass turns it into a `NEWLINE`, or keeps
-    /// it as trivia inside brackets and at the end of a blank line
+
     #[token("\n")]
     LINE_BREAK,
 
-    // layout
     NEWLINE,
     INDENT,
     DEDENT,
-    /// the end of the input, for the parser lookahead. Never in a tree
+
     EOF,
 
-    // literals and names
     #[regex(r"[A-Za-z_][A-Za-z0-9_]*")]
     IDENT,
     #[regex(r"[0-9][0-9_]*|0x[0-9a-fA-F_]+|0b[01_]+|0o[0-7_]+")]
@@ -48,7 +33,6 @@ pub enum SyntaxKind {
     #[regex(r#"f'([^'\\\n]|\\.)*'"#)]
     FSTRING,
 
-    // keywords
     #[token("and")]
     AND_KW,
     #[token("as")]
@@ -101,13 +85,12 @@ pub enum SyntaxKind {
     TRUE_KW,
     #[token("while")]
     WHILE_KW,
-    // contextual keywords, lexed as `IDENT`
+
     PROTOCOL_KW,
     MAP_KW,
     EVENT_KW,
     TYPE_KW,
 
-    // punctuation
     #[token("(")]
     L_PAREN,
     #[token(")")]
@@ -191,18 +174,13 @@ pub enum SyntaxKind {
     #[token(">>")]
     SHR,
 
-    /// a character that starts no token, or a string left open at the end of
-    /// its line. The patterns match only the string, the character is a
-    /// `logos` error that the lexer turns into this kind
     #[regex(r#""([^"\\\n]|\\.)*"#, priority = 1)]
     #[regex(r#"'([^'\\\n]|\\.)*"#, priority = 1)]
     ERROR_TOKEN,
 
-    // nodes
     SOURCE_FILE,
     ERROR,
 
-    // items
     IMPORT,
     IMPORT_NAME,
     FN_DEF,
@@ -214,7 +192,6 @@ pub enum SyntaxKind {
     CONST_DEF,
     TYPE_ALIAS,
 
-    // parts of items
     NAME,
     NAME_REF,
     PATH,
@@ -230,7 +207,6 @@ pub enum SyntaxKind {
     VARIANT,
     VARIANT_FIELDS,
 
-    // types
     PATH_TYPE,
     OPTION_TYPE,
     ARRAY_TYPE,
@@ -238,7 +214,6 @@ pub enum SyntaxKind {
     TYPE_ARG,
     CONST_ARG,
 
-    // statements
     BLOCK,
     EXPR_STMT,
     ASSIGN_STMT,
@@ -256,12 +231,11 @@ pub enum SyntaxKind {
     PASS_STMT,
     COMPTIME_STMT,
 
-    // expressions
     LITERAL,
     NAME_EXPR,
     PAREN_EXPR,
     ARRAY_EXPR,
-    /// `a, b`, only on either side of an assignment
+
     TUPLE_EXPR,
     PREFIX_EXPR,
     BIN_EXPR,
@@ -273,7 +247,6 @@ pub enum SyntaxKind {
     FIELD_EXPR,
     TRY_EXPR,
 
-    // patterns
     WILDCARD_PAT,
     LITERAL_PAT,
     BIND_PAT,
@@ -281,8 +254,6 @@ pub enum SyntaxKind {
     TUPLE_STRUCT_PAT,
     OR_PAT,
 
-    // not a kind: the number of kinds, the bound checked by
-    // `VigilLanguage::kind_from_raw`
     #[doc(hidden)]
     __LAST,
 }
@@ -290,32 +261,24 @@ pub enum SyntaxKind {
 use SyntaxKind::*;
 
 impl SyntaxKind {
-    /// whitespace, comments and raw line breaks: skipped by the parser, kept
-    /// in the tree
     pub fn is_trivia(self) -> bool {
         matches!(self, WHITESPACE | COMMENT | LINE_BREAK)
     }
 
-    /// is it a keyword, contextual or not?
     pub fn is_keyword(self) -> bool {
         (AND_KW as u16..=TYPE_KW as u16).contains(&(self as u16))
     }
 
-    /// the text of every keyword, contextual or not, in the order of their
-    /// kinds. Editors use it for completion and highlighting.
     pub fn keywords() -> impl Iterator<Item = &'static str> {
         (AND_KW as u16..=TYPE_KW as u16).filter_map(|raw| {
             <VigilLanguage as rowan::Language>::kind_from_raw(rowan::SyntaxKind(raw)).text()
         })
     }
 
-    /// is it a token kind, not a node kind?
     pub fn is_token(self) -> bool {
         (self as u16) <= ERROR_TOKEN as u16
     }
 
-    /// the fixed text of a keyword or punctuation, `None` for other tokens
-    /// and for nodes
     pub fn text(self) -> Option<&'static str> {
         Some(match self {
             AND_KW => "and",
@@ -393,8 +356,6 @@ impl SyntaxKind {
         })
     }
 
-    /// the kind in "expected ..." messages: the text in backticks, or a
-    /// description such as "a name"
     pub fn describe(self) -> String {
         if let Some(text) = self.text() {
             return format!("`{text}`");
@@ -414,7 +375,6 @@ impl SyntaxKind {
         .to_string()
     }
 
-    /// is it an augmented assignment operator (`+=`, `<<=`, ...)?
     pub fn is_aug_assign(self) -> bool {
         (PLUS_EQ as u16..=SHR_EQ as u16).contains(&(self as u16))
     }
@@ -426,8 +386,6 @@ impl From<SyntaxKind> for rowan::SyntaxKind {
     }
 }
 
-/// the `rowan` language of Vigil trees. It has no values, it only gives the
-/// kind type to `rowan`
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VigilLanguage {}
 
@@ -436,8 +394,8 @@ impl rowan::Language for VigilLanguage {
 
     fn kind_from_raw(raw: rowan::SyntaxKind) -> SyntaxKind {
         assert!(raw.0 < __LAST as u16, "invalid syntax kind {}", raw.0);
-        // SAFETY: `SyntaxKind` is `repr(u16)` with discriminants from 0
-        // without gaps, and `raw.0` is below `__LAST`
+        // SAFETY: SyntaxKind is repr(u16) with discriminants from 0
+        // without gaps, and raw.0 is below __LAST
         unsafe { std::mem::transmute::<u16, SyntaxKind>(raw.0) }
     }
 

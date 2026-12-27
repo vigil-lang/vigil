@@ -1,7 +1,4 @@
-//! this module writes the programs of the certified backend as a
-//! relocatable ELF object: the code sections, `license` and a symbol table,
-//! which is all aya or libbpf need. Core has no maps, so there is no BTF and
-//! there are no relocations.
+//! Writes the programs compiled without LLVM as a relocatable ELF object.
 
 const EM_BPF: u16 = 247;
 const SHT_PROGBITS: u32 = 1;
@@ -14,7 +11,6 @@ const STB_GLOBAL: u8 = 1;
 const STT_OBJECT: u8 = 1;
 const STT_FUNC: u8 = 2;
 
-/// a section header, before writing it
 struct Section {
     name: u32,
     kind: u32,
@@ -27,14 +23,10 @@ struct Section {
     entsize: u64,
 }
 
-/// a string table of NUL ended names, starting with the empty name ELF
-/// requires
 #[derive(Default)]
 struct Strings(Vec<u8>);
 
 impl Strings {
-    /// adding `s` and returning its offset. There is no sharing, a name added
-    /// twice is stored twice
     fn add(&mut self, s: &str) -> u32 {
         if self.0.is_empty() {
             self.0.push(0);
@@ -46,7 +38,6 @@ impl Strings {
     }
 }
 
-/// writing a 24-byte ELF64 symbol table entry
 fn symbol(out: &mut Vec<u8>, name: u32, info: u8, shndx: u16, value: u64, size: u64) {
     out.extend_from_slice(&name.to_le_bytes());
     out.push(info);
@@ -56,22 +47,15 @@ fn symbol(out: &mut Vec<u8>, name: u32, info: u8, shndx: u16, value: u64, size: 
     out.extend_from_slice(&size.to_le_bytes());
 }
 
-/// the object of one program `name` in `section` (like `xdp`)
 pub fn object(section: &str, name: &str, code: &[u8]) -> Vec<u8> {
     objects(&[(section, name, code)])
 }
 
-/// the object of several `(section, name, code)` programs
-///
-/// programs of the same section go one after the other, as LLVM does, and
-/// each symbol gives start and size. Sections follow the order of their
-/// first program.
 pub fn objects(programs: &[(&str, &str, &[u8])]) -> Vec<u8> {
     let mut shstrtab = Strings::default();
     let mut strtab = Strings::default();
     let license = b"GPL\0";
 
-    // the code of each section, and the name, offset and size of its programs
     type Symbols<'a> = Vec<(&'a str, u64, u64)>;
     let mut code_sections: Vec<(&str, Vec<u8>, Symbols)> = Vec::new();
     for &(section, name, code) in programs {
@@ -87,13 +71,10 @@ pub fn objects(programs: &[(&str, &str, &[u8])]) -> Vec<u8> {
         bytes.extend_from_slice(code);
     }
     let n = code_sections.len();
-    // section indices: 0 is null, code from 1, then `license`, `.symtab`,
-    // `.strtab` and `.shstrtab`
+
     let license_index = n + 1;
     let strtab_index = n + 3;
 
-    // symbol 0 is null, as ELF requires. All the others are global, so the
-    // first global is 1 below
     let mut symtab = Vec::new();
     symbol(&mut symtab, 0, 0, 0, 0, 0);
     for (i, (_, _, symbols)) in code_sections.iter().enumerate() {
@@ -130,8 +111,6 @@ pub fn objects(programs: &[(&str, &str, &[u8])]) -> Vec<u8> {
         shstrtab.add(".shstrtab"),
     ];
 
-    // we write the header last over these 64 bytes, when we know where the
-    // section headers are. `place` writes data aligned and gives its offset
     let mut out = vec![0u8; 64];
     let place = |out: &mut Vec<u8>, data: &[u8], align: usize| {
         while !out.len().is_multiple_of(align) {
@@ -183,7 +162,7 @@ pub fn objects(programs: &[(&str, &str, &[u8])]) -> Vec<u8> {
             flags: 0,
             offset: symtab_at,
             size: symtab.len() as u64,
-            // the string table of the names and the first global symbol
+
             link: strtab_index as u32,
             info: 1,
             align: 8,
@@ -215,9 +194,9 @@ pub fn objects(programs: &[(&str, &str, &[u8])]) -> Vec<u8> {
     while !out.len().is_multiple_of(8) {
         out.push(0);
     }
-    // the section headers, after the data
+
     let headers_at = out.len() as u64;
-    out.extend_from_slice(&[0u8; 64]); // the null section
+    out.extend_from_slice(&[0u8; 64]);
     for s in &sections {
         out.extend_from_slice(&s.name.to_le_bytes());
         out.extend_from_slice(&s.kind.to_le_bytes());
@@ -231,24 +210,22 @@ pub fn objects(programs: &[(&str, &str, &[u8])]) -> Vec<u8> {
         out.extend_from_slice(&s.entsize.to_le_bytes());
     }
 
-    // the ELF header: 64-bit, little-endian, relocatable, BPF, no entry point
-    // and no program headers
     let mut header = Vec::with_capacity(64);
     header.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
     header.extend_from_slice(&[0; 8]);
-    header.extend_from_slice(&1u16.to_le_bytes()); // ET_REL
+    header.extend_from_slice(&1u16.to_le_bytes());
     header.extend_from_slice(&EM_BPF.to_le_bytes());
     header.extend_from_slice(&1u32.to_le_bytes());
-    header.extend_from_slice(&0u64.to_le_bytes()); // entry
-    header.extend_from_slice(&0u64.to_le_bytes()); // program headers
+    header.extend_from_slice(&0u64.to_le_bytes());
+    header.extend_from_slice(&0u64.to_le_bytes());
     header.extend_from_slice(&headers_at.to_le_bytes());
-    header.extend_from_slice(&0u32.to_le_bytes()); // flags
+    header.extend_from_slice(&0u32.to_le_bytes());
     header.extend_from_slice(&64u16.to_le_bytes());
     header.extend_from_slice(&0u16.to_le_bytes());
     header.extend_from_slice(&0u16.to_le_bytes());
     header.extend_from_slice(&64u16.to_le_bytes());
     header.extend_from_slice(&(sections.len() as u16 + 1).to_le_bytes());
-    // the index of `.shstrtab`, the last section
+
     header.extend_from_slice(&(sections.len() as u16).to_le_bytes());
     out[..64].copy_from_slice(&header);
     out
@@ -256,10 +233,9 @@ pub fn objects(programs: &[(&str, &str, &[u8])]) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    /// checking the object with `readelf`, if it is installed
+
     #[test]
     fn readelf_understands_the_object() {
-        // `r0 = 2; exit`, passing every packet
         let code = [0xb7, 0, 0, 0, 2, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0];
         let object = super::object("xdp", "main", &code);
         let path = std::env::temp_dir().join(format!("vigil-elf-{}.o", std::process::id()));
@@ -278,8 +254,6 @@ mod tests {
         assert!(text.contains("FUNC    GLOBAL DEFAULT    1 main"), "{text}");
     }
 
-    /// two programs of the same section, with another one between them, end
-    /// up together in their section
     #[test]
     fn programs_of_one_section_share_it() {
         let code = [0xb7, 0, 0, 0, 2, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0];

@@ -1,6 +1,4 @@
-//! the layout of `@network_order` structs: a header is byte-exact, so its
-//! fields follow each other without padding, in the sizes the analysis
-//! checks, the offsets userspace decodes, and the code that reads packets
+//! Tests of the layout of network-order structs.
 
 use std::process::Command;
 
@@ -9,7 +7,6 @@ use vigil_codegen_llvm::desc::TypeDesc;
 use vigil_sema::ModuleInput;
 use vigil_sema::ty::TyKind;
 
-/// a header where C would add padding: `b` at 2 and 8 bytes in all
 const ODD: &str = "\
 from std.net import XdpContext, XdpAction
 
@@ -34,7 +31,6 @@ def prog(ctx: XdpContext) -> XdpAction:
     return XdpAction.PASS
 ";
 
-/// the analysis of a program with the standard library
 fn analyze(code: &str) -> vigil_sema::Analysis {
     let mut sources = vigil_diagnostics::SourceMap::new();
     let mut inputs = vec![ModuleInput {
@@ -56,8 +52,6 @@ fn analyze(code: &str) -> vigil_sema::Analysis {
     analysis
 }
 
-/// the size and the field offsets of the struct `name`, as compiled code
-/// lays it out
 fn layout(analysis: &vigil_sema::Analysis, name: &str) -> (u64, Vec<u64>) {
     let (id, _) = analysis
         .package
@@ -77,7 +71,7 @@ fn layout(analysis: &vigil_sema::Analysis, name: &str) -> (u64, Vec<u64>) {
 fn headers_have_no_padding() {
     let analysis = analyze(ODD);
     assert_eq!(layout(&analysis, "H"), (7, vec![0, 1, 3]));
-    // inside a C struct, a header is aligned to 1
+
     assert_eq!(layout(&analysis, "Holder"), (16, vec![0, 1, 8]));
 }
 
@@ -97,7 +91,6 @@ fn std_headers_keep_their_offsets() {
     assert_eq!(layout(&analysis, "UdpHdr"), (8, vec![0, 2, 4, 6]));
 }
 
-/// the output of `vigil build --emit <what>` for `code`
 fn emit(code: &str, what: &str) -> String {
     let dir =
         std::env::temp_dir().join(format!("vigil-network-order-{what}-{}", std::process::id()));
@@ -131,7 +124,7 @@ fn ir_of_a_packed_header() {
         ir.contains("= type <{ i8, i16, i32 }>"),
         "the header should be a packed type:\n{ir}"
     );
-    // `parse` checks 7 bytes, and `b` is read from an odd address
+
     assert!(
         ir.contains("i64 7"),
         "the bounds check should be of 7 bytes:\n{ir}"
@@ -150,7 +143,7 @@ fn asm_of_a_packed_header() {
         return;
     }
     let asm = emit(ODD, "asm");
-    // `b` is bytes 1 and 2, `c` bytes 3 to 6, read a byte at a time
+
     for offset in 1..=6 {
         assert!(
             asm.lines()

@@ -1,7 +1,4 @@
-//! this module checks the decorators that connect functions and structs to
-//! the kernel: programs (`@kprobe`, `@xdp`, ...), `@tail`, `@test`,
-//! `@property`, contracts, `@context`, `@helper` and `@network_order`.
-//! The checks run from [`Db`] while collecting signatures and fill its tables.
+//! The decorators that connect functions and structs to the kernel.
 
 use vigil_diagnostics::{Diagnostic, Span, codes};
 
@@ -10,19 +7,16 @@ use crate::hir::*;
 use crate::maps::MapKind;
 use crate::ty::{TyId, TyKind};
 
-/// what the context pointer of a program points to. Each kind is a struct
-/// without fields of the standard library, marked with `@context`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContextKind {
-    /// `struct pt_regs *`, for kprobes, kretprobes, uprobes and uretprobes
     Kprobe,
-    /// the record of a tracepoint
+
     Tracepoint,
-    /// `struct xdp_md *`
+
     Xdp,
-    /// `struct __sk_buff *`
+
     Tc,
-    /// the arguments of an LSM hook, as 64-bit words
+
     Lsm,
 }
 
@@ -38,7 +32,6 @@ impl ContextKind {
         }
     }
 
-    /// the name of the standard library struct for this context
     pub fn struct_name(self) -> &'static str {
         match self {
             ContextKind::Kprobe => "KprobeContext",
@@ -49,7 +42,6 @@ impl ContextKind {
         }
     }
 
-    /// the standard library module that defines the struct
     pub fn module(self) -> &'static str {
         match self {
             ContextKind::Kprobe | ContextKind::Tracepoint | ContextKind::Lsm => "std.bpf",
@@ -57,13 +49,11 @@ impl ContextKind {
         }
     }
 
-    /// does the context give access to a packet, with `parse` and `len`?
     pub fn has_packet(self) -> bool {
         matches!(self, ContextKind::Xdp | ContextKind::Tc)
     }
 }
 
-/// the type of a program, as named by its decorator
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProgramKind {
     Kprobe,
@@ -74,14 +64,11 @@ pub enum ProgramKind {
     Uprobe,
     Uretprobe,
     Lsm,
-    /// `@test`, an XDP program for tests; `vigil` checks it but does not
-    /// run it
+
     Test,
 }
 
 impl ProgramKind {
-    /// the decorators that make a function a program. `@test` is not here
-    /// because tests are checked separately.
     pub const DECORATORS: [&str; 8] = [
         "kprobe",
         "kretprobe",
@@ -93,8 +80,6 @@ impl ProgramKind {
         "lsm",
     ];
 
-    /// the name of the decorator, also the ELF section prefix of a tracing
-    /// program
     pub fn name(self) -> &'static str {
         match self {
             ProgramKind::Kprobe => "kprobe",
@@ -109,7 +94,6 @@ impl ProgramKind {
         }
     }
 
-    /// the kind of program with its article, for messages ("an XDP program")
     pub fn noun(self) -> &'static str {
         match self {
             ProgramKind::Kprobe => "a kprobe program",
@@ -124,7 +108,6 @@ impl ProgramKind {
         }
     }
 
-    /// the context taken by a program of this type
     pub fn context(self) -> ContextKind {
         match self {
             ProgramKind::Kprobe
@@ -133,13 +116,12 @@ impl ProgramKind {
             | ProgramKind::Uretprobe => ContextKind::Kprobe,
             ProgramKind::Lsm => ContextKind::Lsm,
             ProgramKind::Tracepoint => ContextKind::Tracepoint,
-            // a test takes no context, but it is loaded as an XDP program
+
             ProgramKind::Xdp | ProgramKind::Test => ContextKind::Xdp,
             ProgramKind::Tc => ContextKind::Tc,
         }
     }
 
-    /// the name of the action enum of a packet program, `None` for others
     pub fn action_enum(self) -> Option<&'static str> {
         match self {
             ProgramKind::Xdp => Some("XdpAction"),
@@ -148,9 +130,6 @@ impl ProgramKind {
         }
     }
 
-    /// what a program returns when `?` meets `None`: letting the packet go
-    /// on, with `XDP_PASS` (2) or `TC_ACT_OK` (0). The kernel ignores the
-    /// result of a tracing program.
     pub fn default_return(self) -> i64 {
         match self {
             ProgramKind::Xdp => 2,
@@ -158,34 +137,23 @@ impl ProgramKind {
         }
     }
 
-    /// what a program returns when it aborts (index out of bounds, full map).
-    /// It is 0 for every kind: `XDP_ABORTED` for XDP, which the
-    /// `xdp:xdp_exception` tracepoint reports, and `TC_ACT_OK` for TC, which
-    /// has no error action.
     pub fn abort_return(self) -> i64 {
         0
     }
 }
 
-/// what makes a function an eBPF program: its type and where it is attached
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProgramInfo {
     pub kind: ProgramKind,
-    /// what the program is attached to: a kernel function, `binary:symbol`,
-    /// an LSM hook, `category/name`, or `ingress` / `egress` for TC. Empty
-    /// for XDP and tests.
+
     pub target: String,
-    /// the network interface of a packet program, if the decorator names
-    /// one. Whoever loads the program can override it.
+
     pub iface: Option<String>,
-    /// `@tail(map, index)`: the program goes in a program array for
-    /// `tail_call` instead of being attached. The index is within bounds.
+
     pub tail: Option<(String, u32)>,
 }
 
 impl ProgramInfo {
-    /// the ELF section of the program. It tells a loader the program type
-    /// and, for tracing programs, the target.
     pub fn section(&self) -> String {
         match self.kind {
             ProgramKind::Xdp | ProgramKind::Test => "xdp".into(),
@@ -195,8 +163,6 @@ impl ProgramInfo {
     }
 }
 
-/// the decorators a program may use, by what they apply to. Editors offer
-/// them after `@`, and the error for an unknown decorator lists them.
 pub const USER_DECORATORS: &[(&str, &[&str])] = &[
     (
         "programs",
@@ -219,7 +185,6 @@ pub const USER_DECORATORS: &[(&str, &[&str])] = &[
     ("structs", &["network_order"]),
 ];
 
-/// the error for an unknown decorator, listing the known ones
 pub(crate) fn unknown_decorator(decorator: &Decorator) -> Diagnostic {
     let known: Vec<String> = USER_DECORATORS
         .iter()
@@ -234,7 +199,6 @@ pub(crate) fn unknown_decorator(decorator: &Decorator) -> Diagnostic {
         .with_note(known.join("; "))
 }
 
-/// the error for a decorator reserved to the standard library
 fn std_only(decorator: &Decorator) -> Diagnostic {
     Diagnostic::error(format!(
         "`@{}` is reserved to the standard library",
@@ -245,9 +209,6 @@ fn std_only(decorator: &Decorator) -> Diagnostic {
 }
 
 impl Db<'_> {
-    /// checking the decorators of a struct and recording contexts and
-    /// network order structs. Only `@network_order` and, in the standard
-    /// library, `@context` are allowed.
     pub(crate) fn check_struct_decorators(&mut self, id: StructId) {
         let package = self.package;
         let data = &package.structs[id];
@@ -303,10 +264,6 @@ impl Db<'_> {
         }
     }
 
-    /// checking the decorators of a function and recording helpers and
-    /// programs. A function is at most one of program, test, property or
-    /// helper. `@tail` comes last because it needs to know if the function
-    /// is a program.
     pub(crate) fn check_fn_decorators(&mut self, id: FnId) {
         let package = self.package;
         let data = &package.fns[id];
@@ -392,8 +349,6 @@ impl Db<'_> {
         }
     }
 
-    /// checking `@test` (a top-level function without parameters returning
-    /// `bool`) and recording the test as a program
     fn test(&mut self, id: FnId, decorator: &Decorator) {
         let data = &self.package.fns[id];
         let sig = &self.fn_sigs[id];
@@ -423,11 +378,6 @@ impl Db<'_> {
         );
     }
 
-    /// checking `@property`, `@property(cases=N)` and `@property(x=g)`.
-    /// A property is a top-level, non-generic function returning `bool`,
-    /// whose parameters would be generated by a test runner, so they must
-    /// be data. `cases` goes from 1 to 1 000 000, and `x=g`
-    /// names the generator of `x`.
     fn property(&mut self, id: FnId, decorator: &Decorator) {
         let data = &self.package.fns[id];
         let sig = self.fn_sigs[id].clone();
@@ -445,7 +395,6 @@ impl Db<'_> {
             return;
         }
         for arg in &decorator.args {
-            // `x=g`, the values of `x` are made by `g`
             if let (Some(name), ConstExpr::Path(path)) = (&arg.name, &arg.value)
                 && let Some(k) = data.params.iter().position(|p| p.name.text == name.text)
             {
@@ -483,10 +432,6 @@ impl Db<'_> {
         }
     }
 
-    /// checking the generator `path` of a parameter of type `ty`. A
-    /// generator is a function (or a method without `self`) with data
-    /// parameters, returning `ty` or `ty?`, where `None` discards the case.
-    /// It can't be a program, test, property, helper, comptime or generic.
     fn check_generator(&mut self, module: ModuleId, path: &PathRef, ty: TyId) {
         let bad = |message: String, label: &str| {
             Diagnostic::error(message)
@@ -506,7 +451,7 @@ impl Db<'_> {
             ProgramKind::DECORATORS.contains(&n.as_str())
                 || ["test", "property", "helper"].contains(&n.as_str())
         });
-        // a generic template has no signature of its own
+
         let sig = self.fn_sigs.get(g).cloned();
         let Some(sig) =
             sig.filter(|_| !special && data.generic_params.is_empty() && !data.is_comptime)
@@ -550,9 +495,6 @@ impl Db<'_> {
         }
     }
 
-    /// is the type data that a property can take (integers, bools, arrays,
-    /// structs, enums and options of those)? The error type counts as data,
-    /// to avoid reporting twice.
     fn is_data(&self, ty: TyId) -> bool {
         match self.types.kind(ty) {
             TyKind::Int(_) | TyKind::Bool | TyKind::Error => true,
@@ -573,10 +515,6 @@ impl Db<'_> {
         }
     }
 
-    /// checking `@requires(e)` and `@ensures(e)`, with one condition each.
-    /// Neither goes on a helper, a test or a `comptime` function. Also no
-    /// `@requires` on a program, because the kernel calls it, and no
-    /// `@ensures` on a property, since that is what it returns.
     fn contract_decorator(&mut self, id: FnId, decorator: &Decorator, name: &str) {
         let data = &self.package.fns[id];
         let has = |n: &str| data.decorators.iter().any(|d| d.name.to_string() == n);
@@ -620,8 +558,6 @@ impl Db<'_> {
         }
     }
 
-    /// the program array and index of `@tail(stages, 2)`: a `ProgArray` map
-    /// in scope and an index below its `max_entries`
     fn tail(&mut self, module: ModuleId, decorator: &Decorator) -> Option<(String, u32)> {
         let usage = |db: &mut Self, label: &str| {
             db.diags.push(
@@ -663,8 +599,6 @@ impl Db<'_> {
         Some((self.package.maps[map].name.text.clone(), index))
     }
 
-    /// checking `@helper(N)`, used only by the standard library, and
-    /// recording the helper number
     fn helper(&mut self, id: FnId, decorator: &Decorator) {
         let package = self.package;
         let data = &package.fns[id];
@@ -687,9 +621,7 @@ impl Db<'_> {
             );
             return;
         };
-        // helpers take and return scalars in registers. A helper returning
-        // an array or struct fills a buffer passed with its size instead, as
-        // `bpf_get_current_comm(buf, size)`.
+
         let sig = &self.fn_sigs[id];
         let scalar = |kind: &TyKind| {
             matches!(
@@ -697,9 +629,7 @@ impl Db<'_> {
                 TyKind::Int(_) | TyKind::Bool | TyKind::Unit | TyKind::KPtr(_)
             )
         };
-        // the other parameters come after the buffer and its size, as in
-        // `bpf_probe_read_user_str(buf, size, address)`, so at most three
-        // of them fit in the five registers
+
         let fills_buffer = matches!(
             self.types.kind(sig.ret),
             TyKind::Array(..) | TyKind::Struct(_)
@@ -733,7 +663,6 @@ impl Db<'_> {
         self.helpers.insert(id, number);
     }
 
-    /// the value of a string decorator argument
     fn string_arg(&mut self, module: ModuleId, arg: &DecoratorArg) -> Option<String> {
         match self.eval(module, &arg.value) {
             Some(Value::Str(s)) => Some(s),
@@ -741,10 +670,6 @@ impl Db<'_> {
         }
     }
 
-    /// checking the decorator and signature of a program, and recording it.
-    /// The target must fit its kind (no whitespace, `category/name`,
-    /// `binary:symbol`, an identifier for LSM). The program takes its
-    /// context and returns an integer or its action enum.
     fn program(&mut self, id: FnId, decorator: &Decorator, name: &str) {
         let package = self.package;
         let data = &package.fns[id];
@@ -834,7 +759,7 @@ impl Db<'_> {
                 };
                 (target, iface)
             }
-            // can't happen, `@test` is checked by `test`
+
             ProgramKind::Test => (String::new(), None),
         };
 
@@ -853,7 +778,6 @@ impl Db<'_> {
         };
         let span = signature_span(data);
         if !takes_context {
-            // the parameter when there is one, the signature otherwise
             let (span, label) = match (sig.params.as_slice(), data.params.first()) {
                 ([(_, ty)], Some(param)) => (
                     param
@@ -918,7 +842,6 @@ impl Db<'_> {
     }
 }
 
-/// the span of `name(params) -> ret`, for errors about a signature
 fn signature_span(data: &FnData) -> Span {
     let end = data
         .ret
@@ -929,9 +852,6 @@ fn signature_span(data: &FnData) -> Span {
     data.name.span.to(end)
 }
 
-/// the function named by a generator argument of `@property` (`x=g` or
-/// `x=Type.method`) as seen from `module`. Methods are looked up in the
-/// template, not in its instances.
 pub fn generator(
     scopes: &crate::resolve::Scopes,
     package: &Package,
@@ -959,8 +879,6 @@ pub fn generator(
     }
 }
 
-/// the generator of each parameter of a property, `None` when the values
-/// come from the parameter type
 pub fn property_generators(
     scopes: &crate::resolve::Scopes,
     package: &Package,

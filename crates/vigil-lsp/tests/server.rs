@@ -1,5 +1,4 @@
-//! the language server through the protocol: a test client talks to the
-//! server over an in-memory connection, as an editor would over stdio.
+//! Tests of the language server through the protocol.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,17 +18,15 @@ use lsp_types::request::{
 };
 use lsp_types::*;
 
-/// a client of the server, running in a thread
 struct Client {
     conn: Connection,
-    /// the cache of the server, where it writes the standard library and the
-    /// LLVM IR
+
     cache: PathBuf,
-    /// the standard library in it
+
     std_dir: PathBuf,
     server: Option<JoinHandle<Result<(), String>>>,
     next_id: i32,
-    /// the last diagnostics published for each URI
+
     diagnostics: HashMap<String, Vec<Diagnostic>>,
     versions: HashMap<String, i32>,
 }
@@ -136,8 +133,6 @@ impl Client {
         });
     }
 
-    /// the diagnostics of a document after the analysis of its last text:
-    /// any request makes the server analyze and publish first
     fn diagnostics(&mut self, uri: &Uri) -> Vec<Diagnostic> {
         self.symbols(uri);
         self.diagnostics
@@ -216,8 +211,6 @@ fn position(uri: &Uri, at: Position) -> TextDocumentPositionParams {
     }
 }
 
-/// the position of the `n`th (0-based) occurrence of `needle` in `text`,
-/// plus `delta` columns
 fn find(text: &str, needle: &str, n: usize, delta: u32) -> Position {
     let offset = text.match_indices(needle).nth(n).expect(needle).0;
     let line = text[..offset].matches('\n').count() as u32;
@@ -225,7 +218,6 @@ fn find(text: &str, needle: &str, n: usize, delta: u32) -> Position {
     Position::new(line, column + delta)
 }
 
-/// a new empty directory for a test
 fn scratch(name: &str) -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
     let dir = std::env::temp_dir().join(format!(
@@ -257,7 +249,6 @@ def prog(ctx: XdpContext) -> XdpAction:
     return XdpAction.PASS
 ";
 
-/// a lone file on disk, opened with `text`
 fn lone(client: &mut Client, name: &str, text: &str) -> (PathBuf, Uri) {
     let dir = scratch(name);
     let path = dir.join("main.vg");
@@ -272,7 +263,6 @@ fn diagnostics_follow_the_edits() {
     let (_, uri) = lone(&mut client, "diags", PROGRAM);
     assert_eq!(client.diagnostics(&uri), Vec::new());
 
-    // a type error, with its code and position
     let bad = PROGRAM.replace("return a + b", "return a + True");
     client.change(&uri, &bad);
     let diags = client.diagnostics(&uri);
@@ -281,11 +271,9 @@ fn diagnostics_follow_the_edits() {
     assert!(matches!(&diags[0].code, Some(NumberOrString::String(c)) if c.starts_with('E')));
     assert_eq!(diags[0].range.start.line, 7);
 
-    // a syntax error
     client.change(&uri, &PROGRAM.replace("def add(a", "def add a"));
     assert!(!client.diagnostics(&uri).is_empty());
 
-    // fixed: the diagnostics are cleared
     client.change(&uri, PROGRAM);
     assert_eq!(client.diagnostics(&uri), Vec::new());
 }
@@ -326,7 +314,7 @@ fn definition_in_the_standard_library() {
     let Some(GotoDefinitionResponse::Scalar(location)) = definition else {
         panic!("no definition: {definition:?}");
     };
-    // the copy of `std/net.vg` in the cache, which holds the enum
+
     let path = location
         .uri
         .as_str()
@@ -334,7 +322,7 @@ fn definition_in_the_standard_library() {
         .unwrap()
         .to_string();
     assert!(path.ends_with("/net.vg"), "{path}");
-    // in the directory of the options, not in the user's cache
+
     assert!(Path::new(&path).starts_with(&client.std_dir), "{path}");
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("enum XdpAction"));
@@ -343,14 +331,12 @@ fn definition_in_the_standard_library() {
 #[test]
 fn completion_while_typing() {
     let mut client = Client::start();
-    // `p.` is a syntax error: the server completes on a copy with a name
-    // after the dot
+
     let text = PROGRAM.replace("total = add(p.x, p.y)", "total = p.");
     let (_, uri) = lone(&mut client, "complete", &text);
     let members = client.completion(&uri, find(&text, "p.", 0, 2));
     assert_eq!(members, ["x", "y"]);
 
-    // names in scope and keywords
     let text = PROGRAM.replace("    if total > 3:", "    if to");
     client.change(&uri, &text);
     let names = client.completion(&uri, find(&text, "if to", 0, 5));
@@ -358,14 +344,12 @@ fn completion_while_typing() {
         assert!(names.contains(&name.to_string()), "{name} not in {names:?}");
     }
 
-    // decorators after `@`
     let text = PROGRAM.replace("@xdp", "@x");
     client.change(&uri, &text);
     let decorators = client.completion(&uri, find(&text, "@x", 0, 2));
     assert!(decorators.contains(&"xdp".to_string()));
     assert!(decorators.contains(&"kprobe".to_string()));
 
-    // nothing in a comment
     let text = PROGRAM.replace("    p = Point(1, 2)", "    p = Point(1, 2)  # Poi");
     client.change(&uri, &text);
     assert_eq!(
@@ -410,7 +394,6 @@ fn formatting_tokens_hints_and_rename() {
     };
     assert!(tokens.data.len() > 10, "{}", tokens.data.len());
 
-    // the inferred types of `p` and `total`, not of the parameters
     let hints = client
         .request::<InlayHintRequest>(InlayHintParams {
             text_document: TextDocumentIdentifier { uri: uri.clone() },
@@ -428,7 +411,6 @@ fn formatting_tokens_hints_and_rename() {
     assert_eq!(labels, [": Point", ": u32"]);
     assert_eq!(hints[1].position, find(&messy, "total", 0, 5));
 
-    // renaming a local
     let at = position(&uri, find(&messy, "total", 1, 0));
     let range = client.request::<PrepareRenameRequest>(at.clone());
     assert!(range.is_some());
@@ -466,8 +448,6 @@ def prog(ctx: XdpContext) -> XdpAction:
     let main_uri = client.open(&dir.join("src/main.vg"), main);
     assert_eq!(client.diagnostics(&main_uri), Vec::new());
 
-    // an unsaved edit of `util.vg` that breaks `main.vg`: the error is
-    // reported in `main.vg`, though `util.vg` on disk did not change
     let util_uri = client.open(&dir.join("src/util.vg"), util);
     client.change(&util_uri, "def double(x: u64) -> u64:\n    return x * 2\n");
     let diags = client.diagnostics(&main_uri);
@@ -475,7 +455,6 @@ def prog(ctx: XdpContext) -> XdpAction:
     assert_eq!(diags[0].range.start.line, 5);
     assert_eq!(client.diagnostics(&util_uri), Vec::new());
 
-    // and going to the definition of `double` opens `util.vg`
     let definition = client.request::<GotoDefinition>(GotoDefinitionParams {
         text_document_position_params: position(&main_uri, find(main, "double(ctx", 0, 0)),
         work_done_progress_params: Default::default(),
@@ -489,15 +468,13 @@ def prog(ctx: XdpContext) -> XdpAction:
 
 #[test]
 fn typing_a_program_never_breaks_the_server() {
-    // every prefix of a program, as typed, with the requests an editor
-    // sends while typing; the server must answer each one
     let mut client = Client::start();
     let (_, uri) = lone(&mut client, "typing", "");
     let chars: Vec<(usize, char)> = PROGRAM.char_indices().collect();
     for (i, (offset, c)) in chars.iter().enumerate() {
         let text = &PROGRAM[..offset + c.len_utf8()];
         client.change(&uri, text);
-        // the requests at a few points only, to keep the test quick
+
         if i % 7 == 0 || *c == '.' || *c == '(' {
             let end = find(text, &text[text.len() - c.len_utf8()..], 0, 0);
             let end = Position::new(
@@ -516,8 +493,6 @@ fn typing_a_program_never_breaks_the_server() {
 
 #[test]
 fn a_file_outside_the_sources_of_a_project() {
-    // `tests/extra.vg` is in the directory of a project but not among its
-    // sources: it is analyzed alone, as `vigil check tests/extra.vg` would
     let mut client = Client::start();
     let dir = scratch("outside");
     std::fs::write(dir.join("vigil.toml"), "[package]\nname = \"demo\"\n").unwrap();
@@ -534,7 +509,6 @@ fn a_file_outside_the_sources_of_a_project() {
     assert!(hover.is_some());
 }
 
-/// the target of go to definition at `at`: the file name and line
 fn definition_at(client: &mut Client, uri: &Uri, at: Position) -> Option<(String, u32)> {
     let definition = client.request::<GotoDefinition>(GotoDefinitionParams {
         text_document_position_params: position(uri, at),
@@ -575,25 +549,24 @@ def prog(ctx: XdpContext) -> XdpAction:
     return XdpAction.PASS
 ";
     let (_, uri) = lone(&mut client, "types", text);
-    // the server writes the standard library when it first points into it
+
     definition_at(&mut client, &uri, find(text, "XdpAction.DROP", 0, 2));
     let net = std::fs::read_to_string(client.std_dir.join("net.vg")).unwrap();
     let line_of = |needle: &str| -> u32 {
         net[..net.find(needle).expect(needle)].matches('\n').count() as u32
     };
 
-    // the enum before `.DROP`
     let target = definition_at(&mut client, &uri, find(text, "XdpAction.DROP", 0, 2)).unwrap();
     assert_eq!(target.0, "net.vg");
     assert_eq!(target.1, line_of("enum XdpAction"));
-    // types in annotations: of the standard library and of this file
+
     let target = definition_at(&mut client, &uri, find(text, "XdpContext)", 0, 2)).unwrap();
     assert_eq!(target, ("net.vg".into(), line_of("struct XdpContext")));
     let target = definition_at(&mut client, &uri, find(text, "Point)", 0, 1)).unwrap();
     assert_eq!(target, ("main.vg".into(), 2));
     let target = definition_at(&mut client, &uri, find(text, "Point =", 0, 1)).unwrap();
     assert_eq!(target, ("main.vg".into(), 2));
-    // the names and the module path of an import
+
     let target = definition_at(&mut client, &uri, find(text, "XdpContext,", 0, 1)).unwrap();
     assert_eq!(target, ("net.vg".into(), line_of("struct XdpContext")));
     let target = definition_at(&mut client, &uri, find(text, "net import", 0, 1)).unwrap();
@@ -671,13 +644,12 @@ fn measures_of_programs_and_the_ir() {
     let mut client = Client::start();
     let (_, uri) = lone(&mut client, "measure", WITH_MAP);
     let clang = has_clang();
-    // before a build: a lens to measure, and one to see the IR
+
     let lenses = code_lenses(&mut client, &uri);
     assert_eq!(lenses.len(), 2, "{lenses:?}");
     assert!(lenses[0].starts_with("@xdp: "), "{lenses:?}");
     assert_eq!(lenses[1], "LLVM IR");
 
-    // the IR, without or with clang, written to the cache of the server
     let result = command(&mut client, "vigil.showIr", &uri).unwrap();
     let target = result["uri"]
         .as_str()
@@ -693,7 +665,6 @@ fn measures_of_programs_and_the_ir() {
         return;
     }
 
-    // `vigil.build` builds with clang: the lens has the measures
     command(&mut client, "vigil.build", &uri);
     let lenses = code_lenses(&mut client, &uri);
     eprintln!("lens: {}", lenses[0]);
@@ -705,7 +676,6 @@ fn measures_of_programs_and_the_ir() {
         "{lenses:?}"
     );
 
-    // an edit makes the measures stale; saving builds again
     let edited = WITH_MAP.replace("n += 1", "n += 2");
     client.change(&uri, &edited);
     assert!(code_lenses(&mut client, &uri)[0].contains("measure"));
@@ -721,7 +691,7 @@ fn the_kernel_setting() {
     let mut client = Client::start();
     let (_, uri) = lone(&mut client, "kernel", WITH_MAP);
     assert_eq!(client.diagnostics(&uri), Vec::new());
-    // ring buffers need 5.8: on 5.4 the event is an error
+
     client.notify::<lsp_types::notification::DidChangeConfiguration>(
         DidChangeConfigurationParams {
             settings: serde_json::json!({ "vigil": { "kernel": "linux-5.4" } }),
@@ -734,7 +704,7 @@ fn the_kernel_setting() {
         "{}",
         diags[0].message
     );
-    // back to the default
+
     client.notify::<lsp_types::notification::DidChangeConfiguration>(
         DidChangeConfigurationParams {
             settings: serde_json::json!({ "vigil": { "kernel": "" } }),
@@ -748,8 +718,7 @@ fn the_errors_of_a_build() {
     if !has_clang() {
         return;
     }
-    // an unrolled loop that needs more stack than the kernel allows: only the
-    // build finds it, and it is reported on the program
+
     let mut client = Client::start();
     let text = "\
 from std.net import XdpContext, XdpAction, Byte
@@ -775,13 +744,13 @@ def p(ctx: XdpContext) -> XdpAction:
         diags[0].message
     );
     assert_eq!(diags[0].range.start.line, 3);
-    // clang could not build it: the lens says so
+
     let lenses = code_lenses(&mut client, &uri);
     assert_eq!(
         lenses[0], "@xdp: the build failed (see the errors)",
         "{lenses:?}"
     );
-    // an edit drops the errors of the build with its measures
+
     client.change(&uri, &text.replace("range(300)", "range(3)"));
     assert_eq!(client.diagnostics(&uri), Vec::new());
 }

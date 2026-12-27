@@ -1,25 +1,4 @@
-//! this module generates the LLVM IR of one function: a program, an
-//! internal function, or the body of a loop run by `bpf_loop`. Every local
-//! lives in an `alloca`, which the optimizer turns into registers.
-//!
-//! Some facts the code relies on:
-//! - an internal function returns `{ value, i1 }` (or just `i1`), the flag
-//!   set when it aborts, and callers propagate it. A program that aborts
-//!   returns `ProgramKind::abort_return`. We abort on an index out of
-//!   bounds, a full map or a failed lookup of our own per-CPU memory.
-//!   Internal functions are always inlined, so the flags go away.
-//! - integer operations are those of eBPF: arithmetic wraps,
-//!   `x // 0 == 0`, `x % 0 == x`, signed division truncates, shift amounts
-//!   are modulo the width. [`FnGen::fold_arith`] folds with the same rules.
-//! - with `Layout::scratch`, large values live in a per-CPU array, the
-//!   scratch, used like a stack: each internal function gets its frame as a
-//!   hidden first parameter. Those values are handled by address
-//!   ([`FnGen::by_address`]), because a big SSA aggregate would spill to the
-//!   stack anyway.
-//! - with `Layout::bpf_loop`, a long loop body becomes a callback that the
-//!   verifier checks once. Its locals live in a frame struct, with a flag
-//!   saying how the body left and the value of a `return`. Short loops stay
-//!   loops or are unrolled by us ([`FnGen::unrolled`]).
+//! Generates the LLVM IR of one function.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -40,11 +19,6 @@ use crate::meta::Meta;
 use crate::range::{Eval, Range, Ranges};
 use vigil_sema::walk;
 
-// helper numbers and limits
-// -------------------------
-
-/// the number of the helper `bpf_trace_printk`; the constants after it are
-/// the other helpers they name, and the flags of `bpf_map_update_elem`
 const TRACE_PRINTK: u32 = 6;
 const MAP_LOOKUP: u32 = 1;
 const MAP_UPDATE: u32 = 2;
@@ -55,71 +29,38 @@ const BPF_LOOP: u32 = 181;
 const BPF_ANY: u64 = 0;
 const BPF_NOEXIST: u64 = 1;
 
-/// the size in bytes above which [`FnGen::fill`] fills an array, and
-/// [`FnGen::copy`] copies a value, in a loop. Up to it, the stores are
-/// written out, which is shorter and faster.
 const FILL_INLINE: u64 = 256;
 
-/// the largest packet offset of the end of a header that `parse` accepts,
-/// `MAX_PACKET_OFF` of Linux. The verifier only learns the range of a
-/// packet pointer from a check when it is at most this far in, so a header
-/// at a variable offset starts at most at `MAX_PACKET_OFFSET - size`.
 const MAX_PACKET_OFFSET: u64 = 0xFFFF;
-/// the most copies of an `@unroll` loop body that we make ourselves. A
-/// longer loop is left to LLVM, with `llvm.loop.unroll.full`.
+
 const MAX_UNROLLED: u64 = 1024;
-/// the most iterations of a loop without `@unroll` that we unroll, on any
-/// kernel, fewer than [`BPF_LOOP_MIN`]. It is small because unrolling loops
-/// of 16 iterations on kernels without `bpf_loop` made the verifier go past
-/// its limit on a model of `std.ml`.
+
 const AUTO_UNROLL_ITERATIONS: u64 = 7;
-/// the largest size, once unrolled, of a loop without `@unroll` that we
-/// unroll, as [`FnGen::size_of`] counts it
+
 const AUTO_UNROLL_BUDGET: u64 = 256;
-/// the longest format string of `print`, newline and NUL included. It lives
-/// on the 512-byte stack.
+
 const MAX_FORMAT: usize = 128;
-/// the fewest iterations of a loop that runs with `bpf_loop`, when the
-/// kernels have it. A loop with an unknown number of iterations uses it too.
-///
-/// The verifier walks other loops one iteration at a time, and a branch on
-/// what the iterations carry doubles the paths each time: 2^7 paths stays
-/// below the limit.
+
 const BPF_LOOP_MIN: i128 = 8;
-/// the LLVM type of the context of a `bpf_loop` callback: the frame, the
-/// scratch of the locals, the scratch of the callback, the first value of
-/// the loop variable, and the array iterated over
+
 const CALLBACK_CONTEXT: &str = "{ ptr, ptr, ptr, i64, ptr }";
 
-/// how the body of a callback left the loop, in the flag of the frame: a
-/// `return`, an early exit of the function (`?` on `None`), or an abort.
-/// Zero means none of these.
 const FLAG_RETURN: u8 = 1;
 const FLAG_EXIT: u8 = 2;
 const FLAG_ABORT: u8 = 3;
 
-// the generator
-// -------------------------
-
-/// a value: its LLVM operand (or the address of a copy when handled by
-/// address, see [`FnGen::by_address`]) and its Vigil type
 #[derive(Clone, Debug)]
 struct V {
     s: String,
     ty: TyId,
 }
 
-/// what we are generating: a program, which returns an `i64`, or an
-/// internal function, which returns its value and the abort flag
 #[derive(Clone)]
 enum Mode {
     Program { info: ProgramInfo, ret: TyId },
     Internal { ret: TyId },
 }
 
-/// the LLVM symbol of a function. A program keeps its name; an internal
-/// function also gets its id, so two functions with the same name do not
-/// collide.
 pub(crate) fn symbol(analysis: &Analysis, f: FnId) -> String {
     let data = &analysis.package.fns[f];
     if analysis.programs.get(f).is_some() {
@@ -129,8 +70,6 @@ pub(crate) fn symbol(analysis: &Analysis, f: FnId) -> String {
     }
 }
 
-/// the LLVM return type of an internal function: the value and the abort
-/// flag
 fn internal_ret(layout: &Layout, ret: TyId) -> String {
     if layout.is_unit(ret) {
         "i1".into()
@@ -139,75 +78,53 @@ fn internal_ret(layout: &Layout, ret: TyId) -> String {
     }
 }
 
-/// where a local lives
 #[derive(Clone, Copy, Debug)]
 enum Slot {
-    /// an `alloca` of the function
     Stack,
-    /// a field of the frame struct
+
     Frame(u32),
-    /// an offset in the scratch of the function
+
     Scratch(u64),
 }
 
-/// the scratch of a generated function: its frame, then the frame of the
-/// deepest function or callback it calls. Only the frame is known here, so
-/// the caller adds up the rest from `calls` and `callbacks` once every
-/// function is generated.
 #[derive(Debug, Default)]
 pub(crate) struct ScratchUse {
-    /// bytes of the function's own frame, a multiple of 8
     pub frame: u64,
-    /// the internal functions it calls
+
     pub calls: Vec<FnId>,
-    /// the callbacks of its loops
+
     pub callbacks: Vec<ScratchUse>,
 }
 
-/// what a loop run by `bpf_loop` iterates over
 enum Iteration {
-    /// a `range`: the loop variable is `start + index`
     Range { start: V, end: V },
-    /// an array: the loop variable is the element at `index`
+
     Array { array: V },
-    /// a `while`, run at most `bound` times
+
     While { cond: ExprId, bound: u64 },
 }
 
-/// a stage of a program split by `stage()`: a program of its own, reached
-/// from the previous stage by a tail call. A tail call keeps neither the
-/// stack nor the registers, so the variables that live across stages go in
-/// a per-CPU array ([`carry_map`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Stage {
-    /// which stage this is, from 0
     pub index: usize,
-    /// how many stages the program has
+
     pub count: usize,
-    /// the statements of the body in this stage
+
     pub statements: Vec<StmtId>,
-    /// the locals that live across stages
+
     pub carried: Vec<LocalId>,
-    /// the symbol of the program of the stage
+
     pub name: String,
 }
 
-/// the name of the program array of the stages of a program
 pub(crate) fn stages_map(program: &str) -> String {
     format!("_vigil_stages_{program}")
 }
 
-/// the name of the per-CPU array that carries variables from a stage to the
-/// next
 pub(crate) fn carry_map(program: &str) -> String {
     format!("_vigil_carry_{program}")
 }
 
-/// the generator of one function, or of one loop callback
-///
-/// It emits instructions into `code` while walking the body, keeping track
-/// of the open block (`block`, `terminated`). The `alloca`s and the prologue
-/// are kept apart and put first by [`FnGen::finish`].
 pub(crate) struct FnGen<'a, 'm> {
     an: &'a Analysis,
     layout: &'a Layout<'a>,
@@ -225,53 +142,43 @@ pub(crate) struct FnGen<'a, 'm> {
     block: String,
     terminated: bool,
     loc: usize,
-    /// the `continue` and `break` targets of each enclosing loop
+
     loops: Vec<(String, String)>,
-    /// whether some instruction branches to the `abort` block
+
     aborts: bool,
-    /// instructions after the allocas: the scratch of a program, the context
-    /// of a callback, then the addresses of the locals
+
     prologue: Vec<String>,
     slots: Vec<(LocalId, Slot)>,
-    /// the LLVM type of the frame struct, when a loop runs with `bpf_loop`
+
     frame: Option<String>,
-    /// the fields of the frame with the flag and the returned value
+
     flag_field: u32,
     ret_field: Option<u32>,
-    /// the offset of a large returned value in the scratch of the locals
+
     ret_scratch: Option<u64>,
-    /// whether we generate a loop body as a `bpf_loop` callback
+
     callback: bool,
-    /// bytes of scratch used, and the placeholder of their final count.
-    /// Callees get the address past the frame before the frame is complete,
-    /// so [`FnGen::finish`] writes the count in at the end.
+
     scratch_used: u64,
     scratch_mark: String,
     calls: Vec<FnId>,
     callbacks: Vec<ScratchUse>,
-    /// callbacks generated for the loops, emitted after the function
+
     extra: Vec<String>,
-    /// the symbol of the program (of the stage, for a split program)
+
     program_name: String,
-    /// locals whose value is a known constant here: the variable of an
-    /// unrolled loop, in each copy of the body
+
     const_locals: HashMap<LocalId, String>,
-    /// the ranges of the locals of the function ([`crate::range`])
+
     ranges: Rc<Ranges>,
-    /// the alignment of the addresses that may be less aligned than their
-    /// type: parts of a packed `@network_order` struct, and what is inside
-    /// them ([`FnGen::align_at`])
+
     aligns: HashMap<String, u64>,
-    /// the addresses of large locals and temporaries, aligned to 8 by
-    /// [`FnGen::slot_align`]
+
     wide: HashSet<String>,
-    /// the loops of [`FnGen::counted_loop`] not closed yet, innermost last
+
     counted: Vec<Counted>,
 }
 
-/// a loop of [`FnGen::counted_loop`]: the line of the `phi` of its counter,
-/// the counter and its next value, its first block and the one after it,
-/// the end and the step
 struct Counted {
     phi: usize,
     counter: String,
@@ -283,8 +190,6 @@ struct Counted {
 }
 
 impl<'a, 'm> FnGen<'a, 'm> {
-    /// the text of a function, followed by its callbacks, and the scratch it
-    /// uses
     pub fn generate(
         an: &'a Analysis,
         layout: &'a Layout<'a>,
@@ -295,8 +200,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         Self::generate_stage(an, layout, meta, diags, f, None)
     }
 
-    /// the text of a function, or of one stage of a program split by
-    /// `stage()`, followed by its callbacks, and the scratch it uses
     pub fn generate_stage(
         an: &'a Analysis,
         layout: &'a Layout<'a>,
@@ -373,12 +276,8 @@ impl<'a, 'm> FnGen<'a, 'm> {
         g.finish(header)
     }
 
-    /// the statements of a stage, between the variables received from the
-    /// previous stage and those given to the next, which it then calls
     fn stage_body(&mut self, stage: &Stage) {
         if stage.index == 0 {
-            // every carried variable is written before it is read, because
-            // the verifier rejects reads of memory never written
             for &local in &stage.carried {
                 let ty = self.res.locals[local].ty;
                 let zero = self.zero(ty);
@@ -415,13 +314,11 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 "{result} = call i64 inttoptr (i64 {TAIL_CALL} to ptr)(ptr %a0, ptr @\"{map}\", i64 {})",
                 stage.index + 1
             ));
-            // the tail call only returns when the next stage was not loaded,
-            // and then the program returns its default
+
             self.early_exit(false);
         }
     }
 
-    /// the LLVM type of the variables carried between stages
     fn carry_type(&self, stage: &Stage) -> String {
         let fields: Vec<String> = stage
             .carried
@@ -431,8 +328,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         format!("{{ {} }}", fields.join(", "))
     }
 
-    /// the address of the element of the carry array. The program aborts if
-    /// the lookup fails.
     fn carry(&mut self) -> String {
         let key = self.stack_alloca("i32", 4);
         self.emit(format!("store i32 0, ptr {key}, align 4"));
@@ -450,14 +345,11 @@ impl<'a, 'm> FnGen<'a, 'm> {
         ptr
     }
 
-    /// the address of a carried variable in the element of the carry array
     fn carry_field(&mut self, stage: &Stage, carry: &str, field: usize) -> String {
         let ty = self.carry_type(stage);
         self.gep(&ty, carry, &format!("i32 0, i32 {field}"))
     }
 
-    /// the text of the function, followed by its callbacks, and the scratch
-    /// it uses
     fn finish(self, header: String) -> (String, ScratchUse) {
         let mut out = header;
         out.push_str("entry:\n");
@@ -480,9 +372,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         (out, usage)
     }
 
-    /// the `define` line of the function. A program takes its context; an
-    /// internal function takes its scratch, then the address of its result
-    /// when handled by address, then its parameters.
     fn header(&self, f: FnId) -> String {
         let name = match &self.mode {
             Mode::Program { .. } => self.program_name.clone(),
@@ -512,11 +401,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// placing the locals (stack, frame or scratch) and storing the
-    /// parameters, which are the first locals declared
     fn prologue(&mut self) {
-        // `result` exists only in contracts, which are not compiled, so it
-        // gets no place
         let locals: Vec<_> = self
             .res
             .locals
@@ -527,8 +412,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
         if matches!(self.mode, Mode::Program { .. }) && self.layout.scratch.is_some() {
             self.scratch_lookup();
         }
-        // the locals of loops run by `bpf_loop` go in the frame, because that
-        // is all a callback can reach of the function
+
         let mut all = Vec::new();
         walk::stmts(&self.data.body, &self.data.body.root, &mut all);
         let loops: Vec<StmtId> = all
@@ -539,7 +423,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
         for &stmt in &loops {
             in_frame.extend(walk::locals(&self.data.body, self.res, &vec![stmt]));
         }
-        // the fields of the frame, with sizes and alignments
+
         let mut fields = Vec::new();
         let mut field_layouts = Vec::new();
         let mut frame_pointers = false;
@@ -552,8 +436,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
             if size > FILL_INLINE {
                 self.wide.insert(self.local_ptr(id));
             }
-            // a frame local is in memory anyway, so it may as well be in
-            // scratch, unless it holds pointers, which stay on the stack
+
             let scratch_frame = self.layout.scratch.is_some()
                 && in_frame.contains(&id)
                 && !self.layout.has_pointer(ty);
@@ -579,8 +462,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
             self.flag_field = fields.len() as u32;
             fields.push("i8".into());
             field_layouts.push((1, 1));
-            // a large returned value has its own place in scratch, not a
-            // field of the frame
+
             match self.ret_slot_type() {
                 Some(ret) if self.by_address(ret) => {
                     let (size, align) = self.layout.size_align(ret);
@@ -595,8 +477,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 None => {}
             }
             let ty = format!("{{ {} }}", fields.join(", "));
-            // a large frame goes in scratch too, unless it holds pointers.
-            // Its size follows the C layout rules.
+
             let mut size: u64 = 0;
             for &(field_size, align) in &field_layouts {
                 size = size.next_multiple_of(align.max(1)) + field_size;
@@ -626,8 +507,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// looking up the scratch of a program, the only element of its per-CPU
-    /// array. The program aborts if the lookup fails.
     fn scratch_lookup(&mut self) {
         let name = &self.program_name;
         let loc = self.loc;
@@ -647,8 +526,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.aborts = true;
     }
 
-    /// computing the addresses of the locals not on the stack: fields of the
-    /// frame, and offsets in `base`, the scratch of the locals
     fn local_addresses(&mut self, base: &str) {
         for &(id, slot) in &self.slots {
             let address = match slot {
@@ -664,8 +541,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// the type of the returned value kept for a callback: the `u64` of a
-    /// program, the value of an internal function, `None` for unit
     fn ret_slot_type(&self) -> Option<TyId> {
         match &self.mode {
             Mode::Program { .. } => Some(self.an_int(IntTy::U64)),
@@ -674,15 +549,12 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// the offset of `size` newly reserved bytes of scratch
     fn scratch_alloc(&mut self, size: u64, align: u64) -> u64 {
         let offset = self.scratch_used.next_multiple_of(align.max(1));
         self.scratch_used = offset + size;
         offset
     }
 
-    /// the scratch of the callees: just past our own, or `null` without
-    /// scratch. The offset is a placeholder that [`FnGen::finish`] replaces.
     fn callee_scratch(&mut self) -> String {
         if self.layout.scratch.is_none() {
             return "null".into();
@@ -693,7 +565,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         name
     }
 
-    /// where a callback leaves the value of a `return`, if there is one
     fn ret_slot(&mut self) -> Option<String> {
         if let Some(offset) = self.ret_scratch {
             let base = if self.callback { "%lsc" } else { "%sc" };
@@ -702,20 +573,16 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.ret_field.map(|field| self.frame_field(field))
     }
 
-    /// the address of a field of the frame
     fn frame_field(&mut self, field: u32) -> String {
         let ty = self.frame.clone().unwrap_or_default();
         self.gep(&ty, "%frame", &format!("i32 0, i32 {field}"))
     }
 
-    /// writing the flag of the frame (`FLAG_*`)
     fn set_flag(&mut self, flag: u8) {
         let ptr = self.frame_field(self.flag_field);
         self.emit(format!("store i8 {flag}, ptr {ptr}, align 1"));
     }
 
-    /// ending the body: the implicit return at the end, then the `abort`
-    /// block if anything branches to it
     fn epilogue(&mut self) {
         self.loc = self.meta.location(self.sp, self.data.name.span);
         if !self.terminated {
@@ -723,8 +590,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 Mode::Internal { ret } if self.layout.is_unit(*ret) => {
                     self.terminate("ret i1 false")
                 }
-                // a function with a value cannot reach its end, the type
-                // checker ensures it
+
                 _ => self.terminate("unreachable"),
             }
         }
@@ -734,10 +600,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// returning without a value: the default of a program (its abort value
-    /// if `aborted`), or the result of an internal function that aborted or
-    /// gave `None`. A callback sets the flag of the frame and stops the loop
-    /// instead.
     fn early_exit(&mut self, aborted: bool) {
         if self.callback {
             self.set_flag(if aborted { FLAG_ABORT } else { FLAG_EXIT });
@@ -756,7 +618,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
             Mode::Internal { ret } => {
                 let ret = *ret;
                 if self.by_address(ret) && !aborted {
-                    // `None` is all zeros
                     self.memset_zero("%ret", ret);
                 }
                 if self.layout.is_unit(ret) || self.by_address(ret) {
@@ -764,9 +625,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                     return;
                 }
                 let ll = self.internal_ret(ret);
-                // zero even when aborting. With `poison`, LLVM may copy the
-                // value from any register, and the verifier rejects reading
-                // a register never written or clobbered by a call.
+
                 let value = "zeroinitializer";
                 let inner = self.layout.ty(ret);
                 let a = self.tmp();
@@ -778,8 +637,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// whether values of `ty` exist at run time: not unit, strings, floats,
-    /// or the types of unresolved or wrong expressions
     fn representable(&self, ty: TyId) -> bool {
         !matches!(
             self.layout.kind(ty),
@@ -787,30 +644,20 @@ impl<'a, 'm> FnGen<'a, 'm> {
         )
     }
 
-    // emission
-    // -------------------------
-
-    /// a fresh temporary, `%tN`
     fn tmp(&mut self) -> String {
         self.tmp += 1;
         format!("%t{}", self.tmp)
     }
 
-    /// a fresh label, made of `hint` and a number
     fn label(&mut self, hint: &str) -> String {
         self.labels += 1;
         format!("{hint}{}", self.labels)
     }
 
-    /// appending an instruction, with the current debug location
     fn emit(&mut self, instr: impl AsRef<str>) {
         self.emit_md(instr, "");
     }
 
-    /// appending an instruction with more metadata after its location. Code
-    /// after a terminator (after a `return` or a `break`) goes in a fresh
-    /// block nothing branches to, because LLVM accepts no instruction after
-    /// a terminator.
     fn emit_md(&mut self, instr: impl AsRef<str>, extra: &str) {
         if self.terminated {
             let dead = self.label("dead");
@@ -820,7 +667,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.code.push(line);
     }
 
-    /// appending the terminator of the current block
     fn terminate(&mut self, instr: impl AsRef<str>) {
         self.emit(instr);
         self.terminated = true;
@@ -834,8 +680,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.terminate(format!("br i1 {cond}, label %{yes}, label %{no}"));
     }
 
-    /// starting a block, falling through from the current one if it is still
-    /// open
     fn place(&mut self, label: String) {
         if !self.terminated {
             self.code
@@ -846,8 +690,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.terminated = false;
     }
 
-    /// the address of fresh memory for a value of type `ty`: on the stack,
-    /// or in scratch when it is large
     fn alloca(&mut self, ty: TyId) -> String {
         let size = self.layout.size_align(ty).0;
         let align = self.slot_align(ty);
@@ -868,9 +710,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         name
     }
 
-    /// the alignment of fresh memory for a value of type `ty`: the one of
-    /// the type, and 8 for a large value, so [`FnGen::fill`] writes it 8
-    /// bytes at a time
     fn slot_align(&self, ty: TyId) -> u64 {
         let (size, align) = self.layout.size_align(ty);
         if size > FILL_INLINE {
@@ -880,7 +719,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// the address of a fresh `alloca` of LLVM type `ll`
     fn stack_alloca(&mut self, ll: &str, align: u64) -> String {
         let name = self.tmp();
         self.allocas
@@ -896,8 +734,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.layout.ty(ty)
     }
 
-    /// the integer type of `ty`; `i64` for anything else, like a kernel
-    /// pointer
     fn int_ty(&self, ty: TyId) -> IntTy {
         match self.layout.kind(ty) {
             TyKind::Int(int) => *int,
@@ -905,13 +741,10 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// whether values of `ty` are handled by address: with scratch, a large
-    /// value is always the address of a copy only it uses
     fn by_address(&self, ty: TyId) -> bool {
         self.representable(ty) && !self.layout.is_unit(ty) && self.layout.in_scratch(ty)
     }
 
-    /// the LLVM type of a value of `ty`, `ptr` when it is by address
     fn value_ll(&self, ty: TyId) -> String {
         if self.by_address(ty) {
             "ptr".into()
@@ -920,8 +753,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// the LLVM return type of an internal function: the value and the abort
-    /// flag, or only the flag when the value is unit or written to `%ret`
     fn internal_ret(&self, ret: TyId) -> String {
         if self.by_address(ret) {
             "i1".into()
@@ -930,10 +761,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// copying a value of type `ty` word by word. A `memcpy` would load every
-    /// word before storing any, taking a register for each, so we use
-    /// volatile accesses to keep each load next to its store. A large value
-    /// is copied in a loop, as [`FnGen::fill_words`] fills one.
     fn copy(&mut self, to: &str, from: &str, ty: TyId) {
         let (size, _) = self.layout.size_align(ty);
         let word = self.word_at(to, ty).min(self.word_at(from, ty));
@@ -953,7 +780,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 "store volatile {int} {value}, ptr {target}, align {word}"
             ));
             self.end_loop();
-            // the rest is shorter than a word
+
             let mut offset = end;
             let mut width = word / 2;
             while offset < size {
@@ -994,14 +821,10 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// the value of type `ty` at `ptr`: a load, or a copy when handled by
-    /// address
     fn load(&mut self, ptr: &str, ty: TyId) -> V {
         self.load_tagged(ptr, ty, "")
     }
 
-    /// [`FnGen::load`] with metadata after the instruction, like an alias
-    /// tag from [`FnGen::access_tag`]
     fn load_tagged(&mut self, ptr: &str, ty: TyId, tag: &str) -> V {
         if self.by_address(ty) {
             let copy = self.alloca(ty);
@@ -1015,12 +838,10 @@ impl<'a, 'm> FnGen<'a, 'm> {
         V { s: name, ty }
     }
 
-    /// storing a value at `ptr`, or copying it there when handled by address
     fn store(&mut self, value: &V, ptr: &str) {
         self.store_tagged(value, ptr, "");
     }
 
-    /// [`FnGen::store`] with metadata after the instruction
     fn store_tagged(&mut self, value: &V, ptr: &str, tag: &str) {
         if self.by_address(value.ty) {
             self.copy(ptr, &value.s, value.ty);
@@ -1034,14 +855,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         );
     }
 
-    /// the alias tag of an access to the place `e` (a field or an element):
-    /// memory that may be in the packet, or memory that never is. The type
-    /// of the value the place is part of, its `root`, decides.
-    ///
-    /// With the tags, LLVM knows writing a map value does not change the
-    /// packet, and reads a header field like `ip.saddr` only once. An access
-    /// without a tag (root not an aggregate, or holding packet types among
-    /// others) may touch any memory.
     fn access_tag(&mut self, e: ExprId) -> String {
         if !self.layout.optimize {
             return String::new();
@@ -1071,12 +884,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         format!(", !tbaa !{}", self.meta.tbaa(packet))
     }
 
-    /// the address of the receiver of a method, which takes `self` by
-    /// reference, and the place to copy it back to after the call, if any
-    ///
-    /// The method reads `self` as aligned as its type, so a receiver that is
-    /// less aligned, inside a packed struct, is passed as an aligned copy. A
-    /// `@mut` method changes the copy, which we then copy back.
     fn receiver(&mut self, method: FnId, base: ExprId) -> Option<(V, Option<String>)> {
         let self_ty = self.an.fn_sigs[method].params[0].1;
         let s = match *self.layout.kind(self.res.expr_types[base]) {
@@ -1110,9 +917,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         Some((V { s, ty: self_ty }, None))
     }
 
-    /// a call of the method `f`, with the receiver from
-    /// [`FnGen::receiver`] first in `values`, and copying the receiver back
-    /// to `back`
     fn method_call(&mut self, f: FnId, values: Vec<V>, back: Option<String>) -> Option<V> {
         let receiver = values.first().map(|v| v.s.clone());
         let result = self.internal_call(f, values);
@@ -1127,8 +931,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         result
     }
 
-    /// the address of a value: a fresh copy in memory, or its own address
-    /// when handled by address
     fn spill(&mut self, value: &V) -> String {
         if self.by_address(value.ty) {
             return value.s.clone();
@@ -1138,7 +940,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         ptr
     }
 
-    /// element `index`, of type `ty`, of an aggregate value
     fn extract(&mut self, aggregate: &V, index: u32, ty: TyId) -> V {
         if self.by_address(aggregate.ty) {
             let ptr = self.part_ptr(&aggregate.s, aggregate.ty, index);
@@ -1156,7 +957,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         V { s: name, ty }
     }
 
-    /// a value of the aggregate type `ty`, built from its elements
     fn aggregate_value(&mut self, ty: TyId, elements: &[V]) -> V {
         let ll = self.ll(ty);
         if !self.by_address(ty) {
@@ -1171,7 +971,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         V { s: ptr, ty }
     }
 
-    /// the zero value of `ty`, which is `None` for an option
     fn zero(&mut self, ty: TyId) -> V {
         if self.by_address(ty) {
             let ptr = self.alloca(ty);
@@ -1184,7 +983,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// writing zeros over the value of type `ty` at `ptr`
     fn memset_zero(&mut self, ptr: &str, ty: TyId) {
         let size = self.layout.size_align(ty).0;
         if size > FILL_INLINE {
@@ -1197,19 +995,11 @@ impl<'a, 'm> FnGen<'a, 'm> {
         ));
     }
 
-    /// writing `pattern`, `bytes` long, over and over on the value of type
-    /// `ty` at `ptr`, in a loop of the widest stores its alignment allows,
-    /// then the rest with narrower ones
-    ///
-    /// LLVM would turn a large `memset` into a call of `memset`, which eBPF
-    /// does not have, and turns a loop of plain stores back into one, so the
-    /// stores are volatile. The loop has a constant trip count, which the
-    /// verifier follows; 8-byte stores keep it short.
     fn fill_words(&mut self, ptr: &str, ty: TyId, pattern: u64, bytes: u64) {
         let size = self.layout.size_align(ty).0;
         let align = self.word_at(ptr, ty);
         let word = align.max(bytes);
-        // the pattern repeated over a word, little-endian
+
         let mut splat: u64 = 0;
         for k in 0..word / bytes {
             splat |= pattern << (8 * bytes * k);
@@ -1232,7 +1022,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
             ));
             self.end_loop();
         }
-        // the rest is shorter than a word and a whole number of patterns
+
         let mut offset = end;
         let mut width = word / 2;
         while offset < size {
@@ -1250,9 +1040,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// the element and the count of `e` if it is a repeat, `[x] * n`, to
-    /// write in place: handled by address, or large. A large value in a
-    /// register would be one huge store, on which clang takes minutes.
     fn repeat_in_place(&self, e: ExprId) -> Option<(ExprId, u64)> {
         let body = &self.data.body;
         let Expr::Binary { lhs, .. } = body.exprs[e] else {
@@ -1268,17 +1055,11 @@ impl<'a, 'm> FnGen<'a, 'm> {
         Some((*elements.first()?, n)).filter(|_| in_place)
     }
 
-    /// checking if `value` is a constant zero
     fn is_zero(&self, value: &V) -> bool {
         matches!(value.s.as_str(), "false" | "zeroinitializer" | "null")
             || self.constant_int(value) == Some(0)
     }
 
-    /// writing `n` copies of `element` in the array of type `ty` at `ptr`
-    ///
-    /// Zeros are a `memset`, other values one store each. A large array is
-    /// filled in a loop instead: zeros, a constant integer or `true` by words
-    /// ([`FnGen::fill_words`]), any other value by elements.
     fn fill(&mut self, ptr: &str, ty: TyId, element: &V, n: u64) {
         if self.is_zero(element) {
             self.memset_zero(ptr, ty);
@@ -1309,8 +1090,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
             self.fill_words(ptr, ty, pattern, bytes);
             return;
         }
-        // here we hide the address of each element behind an empty asm,
-        // because LLVM would turn the loop into a `memset` of a byte
+
         let i = self.counted_loop(n, 1);
         let at = self.gep(&ll, ptr, &format!("i64 0, i64 {i}"));
         let hidden = self.tmp();
@@ -1322,8 +1102,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.end_loop();
     }
 
-    /// the widest access, up to 8 bytes, that the alignment of `ptr`, the
-    /// address of a value of type `ty`, allows
     fn word_at(&self, ptr: &str, ty: TyId) -> u64 {
         if self.wide.contains(ptr) {
             8
@@ -1332,9 +1110,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// starting a loop of a counter from 0 to `end`, by `step`, which
-    /// [`FnGen::end_loop`] closes. It gives the counter. Both bounds are
-    /// constants, so the verifier knows the counter at each turn.
     fn counted_loop(&mut self, end: u64, step: u64) -> String {
         let body = self.label("fill");
         let done = self.label("filled");
@@ -1342,8 +1117,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
         let before = self.block.clone();
         self.place(body.clone());
         let (i, next) = (self.tmp(), self.tmp());
-        // here the block of the back edge is left blank, because the body
-        // may open new blocks; `end_loop` fills it in
+
         self.emit(format!(
             "{i} = phi i64 [ 0, %{before} ], [ {next}, %LATCH ]"
         ));
@@ -1359,7 +1133,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         i
     }
 
-    /// closing the innermost loop of [`FnGen::counted_loop`]
     fn end_loop(&mut self) {
         let Some(l) = self.counted.pop() else {
             return;
@@ -1373,7 +1146,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.place(l.done);
     }
 
-    /// an SSA aggregate of LLVM type `ll`, built by a chain of `insertvalue`
     fn aggregate(&mut self, ll: &str, elements: &[V]) -> String {
         if elements.is_empty() {
             return "zeroinitializer".into();
@@ -1391,12 +1163,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         current
     }
 
-    /// the address given by `getelementptr inbounds` for `indices` into the
-    /// `ll` at `ptr`
-    ///
-    /// An address inside a less aligned one is at most as aligned. Parts
-    /// of a packed struct are less aligned still, [`FnGen::part_ptr`] says
-    /// how much.
     fn gep(&mut self, ll: &str, ptr: &str, indices: &str) -> String {
         let name = self.tmp();
         self.emit(format!(
@@ -1408,8 +1174,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         name
     }
 
-    /// the alignment of `ptr`, the address of a value of type `ty`: the one
-    /// of the type, unless we know it is less
     fn align_at(&self, ptr: &str, ty: TyId) -> u64 {
         let align = self.layout.size_align(ty).1;
         self.aligns
@@ -1417,11 +1181,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
             .map_or(align, |&known| known.min(align))
     }
 
-    /// recording that `ptr`, at `offset` from `base` (the address of a value
-    /// of type `base_ty`), is only aligned to the largest power of two
-    /// dividing `offset`, and no more than `base`. Only the offsets inside
-    /// packed structs need it, others are multiples of the alignment of what
-    /// is there.
     fn offset_align(&mut self, ptr: &str, base: &str, base_ty: TyId, offset: u64) {
         let base_align = self.align_at(base, base_ty);
         let align = if offset == 0 {
@@ -1434,8 +1193,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// the address of part `index` (a field, or the value of an option) of
-    /// the aggregate of type `ty` at `ptr`
     fn part_ptr(&mut self, ptr: &str, ty: TyId, index: u32) -> String {
         let ll = self.ll(ty);
         let name = self.gep(&ll, ptr, &format!("i32 0, i32 {index}"));
@@ -1448,13 +1205,9 @@ impl<'a, 'm> FnGen<'a, 'm> {
         name
     }
 
-    /// the address of a local, set up by [`FnGen::prologue`]
     fn local_ptr(&self, local: vigil_sema::infer::LocalId) -> String {
         format!("%l{}", local.into_raw().into_u32())
     }
-
-    // statements
-    // -------------------------
 
     fn block(&mut self, block: &Block) {
         for &stmt in block {
@@ -1469,8 +1222,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
         let body = &data.body;
         match &body.stmts[id] {
             Stmt::Missing | Stmt::Pass => {}
-            // a comptime block runs in the compiler, what is left are the
-            // values it gave its variables
+
             Stmt::Comptime(_) => {
                 let values = self
                     .an
@@ -1498,8 +1250,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 value: Some(value),
                 ..
             } if let Some((element, n)) = self.repeat_in_place(*value) => {
-                // here we fill the target in place, because a temporary
-                // would take as much scratch again
                 let ty = self.res.expr_types[*value];
                 let Some(element) = self.expr(element) else {
                     return;
@@ -1514,9 +1264,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 let Some(value) = value.and_then(|v| self.expr(v)) else {
                     return;
                 };
-                // a declaration initializes the variable itself, even one
-                // bound to a reference. A later assignment writes through the
-                // reference.
+
                 let ptr = match self.res.decl_locals.get(id) {
                     Some(&local) => self.local_ptr(local),
                     None => self.place_ptr(*target).0,
@@ -1622,28 +1370,25 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// returning from the function with the value of a `return`
     fn ret(&mut self, value: Option<V>) {
         let value = self.returned(value);
         self.return_value(value);
     }
 
-    /// what a `return` gives back: the `i64` of a program, the value of an
-    /// internal function (`None` for unit)
     fn returned(&mut self, value: Option<V>) -> Option<String> {
         match &self.mode {
             Mode::Program { ret, .. } => {
                 let ret = *ret;
                 Some(match (value, self.layout.kind(ret).clone()) {
                     (None, _) => "0".to_string(),
-                    // an action enum returns the index of its variant
+
                     (Some(v), TyKind::Enum(_)) => {
                         let u32_ty = self.an_int(IntTy::U32);
                         let tag = self.extract(&v, 0, u32_ty);
                         self.widen(&tag, IntTy::U32)
                     }
                     (Some(v), TyKind::Int(int)) => self.widen(&v, int),
-                    // a test returns 1 when it passes
+
                     (Some(v), TyKind::Bool) => {
                         let name = self.tmp();
                         self.emit(format!("{name} = zext i1 {} to i64", v.s));
@@ -1657,9 +1402,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// returning a value from [`Self::returned`]. A callback cannot return
-    /// for the function, so it leaves the value in the frame, sets the flag
-    /// and stops the loop.
     fn return_value(&mut self, value: Option<String>) {
         if self.callback {
             if let (Some(value), Some(ty)) = (value, self.ret_slot_type())
@@ -1698,7 +1440,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// an integer of type `int` widened to an `i64`, by its signedness
     fn widen(&mut self, value: &V, int: IntTy) -> String {
         if int.bits() == 64 {
             return value.s.clone();
@@ -1709,9 +1450,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         name
     }
 
-    /// emitting a loop. `header` computes the condition and branches to the
-    /// body or out, `body` runs in the loop, and `latch` (the `continue`
-    /// target) goes to the next iteration.
     fn loop_parts(
         &mut self,
         unroll: Unroll,
@@ -1731,8 +1469,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.loops.pop();
         self.place(latch_label);
         latch(self);
-        // with large values in scratch LLVM must not unroll either, because
-        // the copies would load many of them at once and spill to the stack
+
         let extra = if unroll == Unroll::Always {
             format!(", !llvm.loop !{}", self.meta.unroll())
         } else if unroll == Unroll::Never || self.layout.scratch.is_some() {
@@ -1745,8 +1482,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.place(exit);
     }
 
-    /// emitting a `for` over a `range` or an array: with `bpf_loop`,
-    /// unrolled by us, or as a plain loop
     fn for_loop(&mut self, id: StmtId, iter: ExprId, body: &'a Block, unroll: Unroll) {
         let binding = self.res.for_locals[id];
         let binding_ptr = self.local_ptr(binding);
@@ -1802,9 +1537,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 |g| {
                     let mut value = g.load(&counter, element_ty);
                     if unroll != Unroll::Always {
-                        // here we make the variable opaque to LLVM, otherwise
-                        // it replaces sums over the loop variable by a closed
-                        // form with 128-bit products, which eBPF lacks
+
                         let sequence = g.meta.passthrough();
                         let opaque = g.tmp();
                         g.emit(format!(
@@ -1832,7 +1565,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
             return;
         }
 
-        // an array, iterated by index
         let Some(array) = self.expr(iter) else {
             return;
         };
@@ -1888,13 +1620,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         );
     }
 
-    /// the number of copies of the body of a loop of `iterations`
-    /// iterations, when we unroll it ourselves ([`FnGen::unrolled`])
-    ///
-    /// With `@unroll`, up to [`MAX_UNROLLED`] iterations. Without it, only a
-    /// short loop with a small body ([`AUTO_UNROLL_ITERATIONS`],
-    /// [`AUTO_UNROLL_BUDGET`]), because then the copies are straight code
-    /// the verifier walks no more than the loop.
     fn unrolled_count(&self, unroll: Unroll, iterations: i128, body: &Block) -> Option<u64> {
         if !self.layout.optimize {
             return None;
@@ -1904,8 +1629,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
             Unroll::Always => (count <= MAX_UNROLLED).then_some(count),
             Unroll::Never => None,
             Unroll::Auto => {
-                // the copies would load large values in scratch at once and
-                // spill them, as in `loop_parts`
                 if self.layout.scratch.is_some() || count > AUTO_UNROLL_ITERATIONS {
                     return None;
                 }
@@ -1915,9 +1638,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// the size of a block once its loops are unrolled, in expressions and
-    /// statements. `None` when it has a comptime block or a loop that would
-    /// not be unrolled (a `while`, a `bpf_loop` loop, or unknown length).
     fn size_of(&self, block: &Block) -> Option<u64> {
         let body = &self.data.body;
         let exprs = |e: ExprId| walk::subexprs(body, e).len() as u64;
@@ -1965,7 +1685,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         Some(total)
     }
 
-    /// the number of iterations of a `for` over `iter`, when it is a constant
     fn loop_iterations(&self, iter: ExprId) -> Option<i128> {
         let body = &self.data.body;
         match &body.exprs[iter] {
@@ -1985,12 +1704,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// emitting an unrolled loop: `count` copies of the body, each after
-    /// `bind` sets the loop variable for iteration `k`. `continue` goes to
-    /// the next copy, `break` past the last.
-    ///
-    /// We unroll here instead of in LLVM so each copy sees the variable as a
-    /// constant, and array and table indices fold with no bounds check.
     fn unrolled(&mut self, count: u64, body: &'a Block, mut bind: impl FnMut(&mut Self, u64)) {
         let exit = self.label("endloop");
         for k in 0..count {
@@ -2004,7 +1717,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.place(exit);
     }
 
-    /// whether a block may assign `local`, declared outside it
     fn writes_local(&self, block: &Block, local: LocalId) -> bool {
         let body = &self.data.body;
         let mut stmts = Vec::new();
@@ -2024,9 +1736,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         })
     }
 
-    /// whether a loop runs with `bpf_loop`: a long loop, or one whose length
-    /// is only known at run time, unless it has `@unroll`. A `while` counts
-    /// by its bound, `@bounded(N)`.
     fn runs_with_bpf_loop(&self, stmt: StmtId) -> bool {
         if !self.layout.bpf_loop {
             return false;
@@ -2066,8 +1775,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// the value of an integer expression known at compile time: a literal,
-    /// a constant, or a sum, difference or product of them
     fn const_int(&self, e: ExprId) -> Option<i128> {
         match self.res.res.get(e) {
             Some(Res::ConstValue(v)) => return Some(*v),
@@ -2098,8 +1805,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// emitting a loop as a call to `bpf_loop` with the body in a callback,
-    /// then leaving the function if the body did, as the frame flag says
     fn callback_loop(&mut self, id: StmtId, body: &'a Block, iteration: Iteration) {
         let (count, start, array) = match &iteration {
             Iteration::Range { start, end } => {
@@ -2130,8 +1835,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.extra.push(text);
         self.callbacks.push(usage);
 
-        // the context lives only during the call, so the contexts of the
-        // loops of a function share their stack slot
         let context = self.stack_alloca(CALLBACK_CONTEXT, 8);
         self.emit(format!(
             "call void @llvm.lifetime.start.p0(i64 40, ptr {context})"
@@ -2162,8 +1865,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.emit(format!(
             "call void @llvm.lifetime.end.p0(i64 40, ptr {context})"
         ));
-        // `bpf_loop` refuses more than 2^23 iterations with a negative
-        // result, and then the program aborts
+
         let failed = self.tmp();
         self.emit(format!("{failed} = icmp slt i64 {result}, 0"));
         let ran = self.label("ran");
@@ -2192,13 +1894,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.place(after);
     }
 
-    /// the text of a loop body as a `bpf_loop` callback,
-    /// `i64 (i64 index, ptr context)`, which returns 1 to stop the loop, and
-    /// the scratch it uses
-    ///
-    /// The callback has its own generator, sharing the places of the locals
-    /// with the function: it reaches the frame and the scratch through its
-    /// context.
     fn callback(
         &mut self,
         name: &str,
@@ -2288,8 +1983,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
             Iteration::Array { array } => {
                 let binding = g.res.for_locals[id];
                 let ty = g.res.locals[binding].ty;
-                // `bpf_loop` runs the callback only for indices below the
-                // length of the array, so no bounds check
+
                 let range = match *g.layout.kind(array.ty) {
                     TyKind::Array(_, len) => Some(Range {
                         lo: 0,
@@ -2323,10 +2017,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
         g.finish(header)
     }
 
-    /// the type of the integers `int`
     fn an_int(&self, int: IntTy) -> TyId {
-        // cannot fail, every integer type is interned when the interner is
-        // created
         self.layout
             .analysis
             .types
@@ -2334,8 +2025,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
             .expect("integer types are interned")
     }
 
-    /// emitting a `while`: with `bpf_loop`, or as a plain loop that runs at
-    /// most its bound times
     fn while_loop(&mut self, id: StmtId, cond: ExprId, body: &'a Block, unroll: Unroll) {
         let bound = self.res.loop_bounds.get(id).copied().unwrap_or(1);
         if self.runs_with_bpf_loop(id) {
@@ -2350,12 +2039,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.loop_parts(
             unroll,
             |g, body_label, exit| {
-                // `@bounded(N)`: at most N iterations. The count goes through
-                // an empty asm, because reasoning on it and the condition
-                // together, LLVM left branches to loops without exit
-                // (`goto -1`) that the verifier must prove dead.
-                // `llvm.bpf.passthrough` is not enough, the backend sees
-                // through it.
                 let count = g.load(&counter, index_ty);
                 let opaque = g.tmp();
                 g.emit(format!(
@@ -2387,8 +2070,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         );
     }
 
-    /// emitting a `match`: each arm in turn, its pattern then its guard, and
-    /// on a failure the next arm
     fn match_stmt(&mut self, scrutinee: ExprId, arms: &'a [MatchArm]) {
         let Some(value) = self.expr(scrutinee) else {
             return;
@@ -2411,13 +2092,11 @@ impl<'a, 'm> FnGen<'a, 'm> {
             }
             self.place(next);
         }
-        // not reachable, the type checker ensures the arms are exhaustive
+
         self.terminate("unreachable");
         self.place(end);
     }
 
-    /// testing the value at `ptr` against a pattern: it branches to `fail`
-    /// if it does not match, and binds the names of the pattern otherwise
     fn pattern(&mut self, pat: PatId, ptr: &str, ty: TyId, fail: &str) {
         let data = self.data;
         let body = &data.body;
@@ -2515,7 +2194,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// branching to `fail` unless a value equals a constant
     fn test_eq(&mut self, value: &V, constant: &str, fail: &str) {
         let ll = self.ll(value.ty);
         let cond = self.tmp();
@@ -2525,8 +2203,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.place(ok);
     }
 
-    /// whether the option at `ptr` is `Some`. An option of a reference is a
-    /// pointer, null for `None`; the others have a `bool` tag first.
     fn option_tag(&mut self, ptr: &str, ty: TyId) -> V {
         if self.layout.is_niche(ty) {
             let value = self.load(ptr, ty);
@@ -2543,7 +2219,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.load(&tag_ptr, bool_ty)
     }
 
-    /// the variant index of the enum at `ptr`, its first field
     fn enum_tag(&mut self, ptr: &str, e: EnumId) -> V {
         let ll = format!("%e.{}", e.into_raw());
         let tag_ptr = self.gep(&ll, ptr, "i32 0, i32 0");
@@ -2551,11 +2226,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.load(&tag_ptr, u32_ty)
     }
 
-    // places
-    // -------------------------
-
-    /// whether `e` designates memory of the function: a local, a table, or a
-    /// field or element of one
     fn is_place(&self, e: ExprId) -> bool {
         match &self.data.body.exprs[e] {
             Expr::Name(_) => match self.res.res.get(e) {
@@ -2571,8 +2241,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// the address of the base of a field or element, and its type: a place,
-    /// or the value of a reference (`ctx.parse[H](0)?`)
     fn base_ptr(&mut self, base: ExprId) -> (String, TyId) {
         if !self.is_place(base)
             && let TyKind::Ref(inner) = *self.layout.kind(self.res.expr_types[base])
@@ -2583,7 +2251,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.place_ptr(base)
     }
 
-    /// the address of an assignable expression, and its type
     fn place_ptr(&mut self, e: ExprId) -> (String, TyId) {
         let ty = self.res.expr_types[e];
         match &self.data.body.exprs[e] {
@@ -2591,8 +2258,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 Some(Res::Local(local)) => {
                     let local_ty = self.res.locals[local].ty;
                     let ptr = self.local_ptr(local);
-                    // a variable bound to a reference designates the
-                    // referenced memory
+
                     match *self.layout.kind(local_ty) {
                         TyKind::Ref(inner) => (self.load(&ptr, local_ty).s, inner),
                         _ => (ptr, local_ty),
@@ -2622,13 +2288,10 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// fresh memory, for an expression that is not a place
     fn spill_poison(&mut self, ty: TyId) -> String {
         self.alloca(ty)
     }
 
-    /// the range of the values of an integer expression, when we optimize
-    /// ([`crate::range`])
     fn range_of(&self, e: ExprId) -> Option<Range> {
         if !self.layout.optimize {
             return None;
@@ -2642,9 +2305,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         .expr(e)
     }
 
-    /// the address of element `index` of the array at `ptr`. The program
-    /// aborts if the index is out of bounds; we leave out the check when
-    /// `range`, the range of the index, shows it is inside the array.
     fn element_ptr(
         &mut self,
         ptr: &str,
@@ -2659,8 +2319,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         let wide = if int.bits() == 64 {
             index.s.clone()
         } else {
-            // widened by its signedness, a negative index is huge as an
-            // unsigned number, so one unsigned comparison checks both bounds
             let name = self.tmp();
             let ext = if int.signed() { "sext" } else { "zext" };
             self.emit(format!("{name} = {ext} i{} {} to i64", int.bits(), index.s));
@@ -2676,17 +2334,11 @@ impl<'a, 'm> FnGen<'a, 'm> {
             self.place(ok);
         }
         let ll = self.ll(array_ty);
-        // a constant index needs no more, the address is a constant offset
+
         if index.s.parse::<i128>().is_ok() {
             return self.gep(&ll, ptr, &format!("i64 0, i64 {wide}"));
         }
-        // the verifier must know the bound of the register added to the
-        // pointer. The check above may be on another register (a narrower
-        // copy, or one LLVM reloads), and the range analysis may rely on
-        // things the verifier does not follow, like a `clamp` without
-        // branches. So we bound the index right before the address. The
-        // empty asm keeps LLVM from removing the bound, which it may know is
-        // a no-op, and is opaque to instruction selection too.
+
         let opaque = self.tmp();
         let effects = if self.layout.optimize { " #4" } else { "" };
         self.emit(format!(
@@ -2695,8 +2347,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         let last = len.saturating_sub(1);
         let safe = self.tmp();
         if proven && len.is_power_of_two() {
-            // inside the bounds and a power of two: masking is a no-op, and
-            // one instruction
             self.emit(format!("{safe} = and i64 {opaque}, {last}"));
         } else {
             let beyond = self.tmp();
@@ -2705,10 +2355,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 "{safe} = select i1 {beyond}, i64 {last}, i64 {opaque}"
             ));
         }
-        // the bounded index is small and the stack array aligned, so
-        // instruction selection would add it with an `or`, which the
-        // verifier rejects on pointers. Behind another empty asm LLVM does
-        // not know its bits, but the verifier does.
+
         let hidden = self.tmp();
         self.emit(format!(
             "{hidden} = call i64 asm \"\", \"=r,0\"(i64 {safe}){effects}"
@@ -2716,11 +2363,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.gep(&ll, ptr, &format!("i64 0, i64 {hidden}"))
     }
 
-    // expressions
-    // -------------------------
-
-    /// the value of an expression; a reference is read when the type checker
-    /// marked its value as used
     fn expr(&mut self, e: ExprId) -> Option<V> {
         let value = self.expr_inner(e)?;
         if self.res.derefs.contains(&e)
@@ -2731,9 +2373,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         Some(value)
     }
 
-    /// the value of an expression, leaving a reference as an address. `None`
-    /// when it has no value at run time: unit, a string, a float, `...`, or
-    /// an expression missing from the source.
     fn expr_inner(&mut self, e: ExprId) -> Option<V> {
         let ty = self
             .res
@@ -2759,10 +2398,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 let Some(Res::KernelField(index)) = self.res.res.get(e).copied() else {
                     return None;
                 };
-                // a field of an embedded struct, like `cred.uid.val`, is one
-                // access from the outermost struct, as clang emits it. An
-                // embedded struct may be anonymous, and loaders find the
-                // relocation types by name.
+
                 let mut base = *base;
                 let mut access = self.res.kernel_accesses[index as usize].clone();
                 while let Expr::Field { base: inner, .. } = body.exprs[base]
@@ -2810,7 +2446,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
                         };
                         let base = self.expr(base)?;
                         match *self.layout.kind(base.ty) {
-                            // a field of a referenced struct, read in place
                             TyKind::Ref(inner) => {
                                 let ptr = self.part_ptr(&base.s, inner, i);
                                 self.load(&ptr, ty)
@@ -2836,9 +2471,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
                     return self.map_index(m, index, ty);
                 }
                 if self.table_base(base).is_some() {
-                    // a table has no effects, so we can evaluate the index
-                    // first, and an element at a constant index becomes an
-                    // immediate
                     let range = self.range_of(index);
                     let index = self.expr(index)?;
                     if let Some(element) = self.table_element(base, &index) {
@@ -2926,9 +2558,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 }
             }
             Expr::Try(inner) => {
-                // `ctx.parse[H](offset)?` branches straight to the early
-                // exit. No null pointer is built, so the verifier sees only
-                // the bounds checks.
                 if let Expr::Call { callee, args } = &body.exprs[*inner]
                     && let Some(Res::PacketParse(header)) = self.res.res.get(*callee).copied()
                     && let Expr::Index { base, .. } = body.exprs[*callee]
@@ -2977,8 +2606,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         Some(value)
     }
 
-    /// the constant of a table computed by a comptime function, when `base`
-    /// names one
     fn table_base(&self, base: ExprId) -> Option<ConstId> {
         if !matches!(self.data.body.exprs[base], Expr::Name(_)) {
             return None;
@@ -2989,9 +2616,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.table(c).map(|_| c)
     }
 
-    /// `TABLE[i]` at an index that is a constant here (after unrolling or
-    /// folding): the element itself as an immediate, instead of a load from
-    /// the global
     fn table_element(&mut self, base: ExprId, index: &V) -> Option<V> {
         let c = self.table_base(base)?;
         let ty = self.an.consts[c].0;
@@ -3012,8 +2636,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         })
     }
 
-    /// the value of an integer known at compile time, from its LLVM constant
-    /// (wrapped to the type and written signed by `int_const`)
     fn constant_int(&self, value: &V) -> Option<i128> {
         let raw = value.s.parse::<i128>().ok()?;
         let int = self.int_ty(value.ty);
@@ -3024,7 +2646,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         })
     }
 
-    /// the global of a table computed by a comptime function
     fn table(&self, c: ConstId) -> Option<String> {
         let ty = self.an.consts[c].0;
         let computed = self.an.comptime_consts.get(c).is_some();
@@ -3032,8 +2653,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
             .then(|| format!("@\"vigil.const.{}\"", c.into_raw()))
     }
 
-    /// the value of a constant: a load from its global for a table, an LLVM
-    /// constant otherwise
     fn const_value(&mut self, c: ConstId) -> V {
         let (ty, value) = self.an.consts[c];
         if let Some(table) = self.table(c) {
@@ -3057,7 +2676,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         V { s, ty }
     }
 
-    /// a value of an enum: the variant index, then the payload
     fn enum_value(&mut self, e: EnumId, variant: u32, payload: &[V]) -> V {
         let ty = self
             .an
@@ -3080,14 +2698,11 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.load(&ptr, ty)
     }
 
-    /// `a and b` or `a or b`, evaluating `b` only when `a` does not decide
     fn short_circuit(&mut self, op: BinaryOp, lhs: ExprId, rhs: ExprId) -> Option<V> {
         let a = self.expr(lhs)?;
         let rhs_label = self.label("rhs");
         let end = self.label("sc");
-        // the predecessors of `end` are read after branching, because an
-        // operand that ends its block, as `?` does, moves the branch to a
-        // new block
+
         if op == BinaryOp::And {
             self.cond_br(&a.s, &rhs_label, &end);
         } else {
@@ -3111,10 +2726,8 @@ impl<'a, 'm> FnGen<'a, 'm> {
         })
     }
 
-    /// a comparison, signed or unsigned by the type of `a`
     fn compare(&mut self, op: BinaryOp, a: &V, b: &V, bool_ty: TyId) -> V {
         let (a, b) = match self.layout.kind(a.ty) {
-            // variants without fields are equal when their indices are
             TyKind::Enum(_) => {
                 let u32_ty = self.an_int(IntTy::U32);
                 (self.extract(a, 0, u32_ty), self.extract(b, 0, u32_ty))
@@ -3143,8 +2756,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// an arithmetic or bitwise operation on integers of the type of `a`, as
-    /// the eBPF instructions do it (see the module header)
     fn arith(&mut self, op: BinaryOp, a: V, b: V) -> V {
         let ty = a.ty;
         let int = self.int_ty(ty);
@@ -3192,8 +2803,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 if !int.signed() {
                     return self.unsigned_div(&a, &b, rem);
                 }
-                // signed: we divide the magnitudes and fix the sign, because
-                // eBPF has signed division only from kernel 6.6
+
                 let abs = |g: &mut Self, v: &V| -> (String, V) {
                     let negative = g.tmp();
                     g.emit(format!("{negative} = icmp slt {ll} {}, 0", v.s));
@@ -3225,15 +2835,11 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 ));
                 V { s: name, ty }
             }
-            // `/` cannot be here, the type checker rejects it on integers
+
             _ => a,
         }
     }
 
-    /// `a op b` when both are constants, as the instructions compute it
-    /// ([`FnGen::arith`]): wrapping, shift amounts modulo the width. Division
-    /// is left to LLVM. The result must still be wrapped to its type by
-    /// `int_const`.
     fn fold_arith(&self, op: BinaryOp, a: &V, b: &V) -> Option<i128> {
         let (x, y) = (self.folded(a)?, self.folded(b)?);
         let int = self.int_ty(a.ty);
@@ -3249,9 +2855,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 if op == BinaryOp::Shl {
                     x << amount
                 } else {
-                    // `x` is the value of its type, so this is an arithmetic
-                    // shift for signed types and a logical one for unsigned
-                    // ones, which are non-negative
                     x >> amount
                 }
             }
@@ -3259,8 +2862,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         })
     }
 
-    /// the value of a constant integer, when we fold constants
-    /// (`Options::optimize`)
     fn folded(&self, value: &V) -> Option<i128> {
         if !self.layout.optimize || !matches!(self.layout.kind(value.ty), TyKind::Int(_)) {
             return None;
@@ -3268,8 +2869,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         self.constant_int(value)
     }
 
-    /// `a // b` or `a % b` on unsigned values, with the eBPF results for a
-    /// zero divisor: 0 for the quotient, `a` for the remainder
     fn unsigned_div(&mut self, a: &V, b: &V, rem: bool) -> V {
         let ll = self.ll(a.ty);
         let zero = self.tmp();
@@ -3290,8 +2889,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         V { s: name, ty: a.ty }
     }
 
-    /// an integer, a `bool` or a kernel pointer converted to the integer type
-    /// `int`: truncated, or extended by the signedness of its type
     fn convert(&mut self, value: &V, int: IntTy) -> V {
         let target = self.an_int(int);
         if let TyKind::KPtr(_) = self.layout.kind(value.ty) {
@@ -3342,11 +2939,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    // calls
-    // -------------------------
-
-    /// the value of a call: a function, a method, a helper, a constructor, a
-    /// builtin, a map method, or a context method
     fn call(&mut self, e: ExprId, callee: ExprId, args: &'a [Arg]) -> Option<V> {
         let ty = self
             .res
@@ -3431,10 +3023,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                     self.layout.kind(context.ty),
                     TyKind::Struct(s) if self.an.struct_contexts.get(*s) == Some(&ContextKind::Lsm)
                 );
-                // the registers of the arguments and the result are at
-                // offsets of `struct pt_regs` that depend on the
-                // architecture. An LSM program gets the hook arguments as an
-                // array of 64-bit words instead.
+
                 let arch = self.layout.arch;
                 let offset = match self.res.res.get(callee) {
                     Some(Res::KprobeArg(n)) if lsm => 8 * *n as usize,
@@ -3455,9 +3044,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// the arguments of a call of `f` in parameter order, with the defaults
-    /// of the parameters left out. They are evaluated in source order, and
-    /// keyword arguments are matched by name.
     fn call_arguments(&mut self, f: FnId, args: &[Arg]) -> Option<Vec<V>> {
         let sig = &self.an.fn_sigs[f];
         let params: Vec<(String, TyId)> = sig.call_params().to_vec();
@@ -3489,8 +3075,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
             .collect()
     }
 
-    /// the arguments of a call in the order of `names`, the fields of a
-    /// struct, evaluated in source order. `None` if one is missing.
     fn arguments(&mut self, names: &[String], args: &[Arg]) -> Option<Vec<V>> {
         let mut slots: Vec<Option<V>> = vec![None; names.len()];
         for (i, arg) in args.iter().enumerate() {
@@ -3504,8 +3088,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         slots.into_iter().collect()
     }
 
-    /// the value of a call of an internal function, `None` for unit. The
-    /// caller aborts if the callee did.
     fn internal_call(&mut self, f: FnId, values: Vec<V>) -> Option<V> {
         let ret = self.an.fn_sigs[f].ret;
         let ll = self.internal_ret(ret);
@@ -3551,9 +3133,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         Some(V { s: name, ty: ret })
     }
 
-    /// the value of a call of the kernel helper `number`. Every argument is
-    /// passed as a 64-bit word, and the result is cut back to the type of
-    /// `f`.
     fn helper_call(&mut self, number: u32, f: FnId, values: &[V]) -> Option<V> {
         let mut args = Vec::new();
         for value in values {
@@ -3575,8 +3154,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
             args.push(format!("i64 {wide}"));
         }
         let ret = self.an.fn_sigs[f].ret;
-        // a helper giving an aggregate fills a buffer given with its size, as
-        // `bpf_get_current_comm(buf, size)` does
+
         if matches!(self.layout.kind(ret), TyKind::Array(..) | TyKind::Struct(_)) {
             let buffer = self.alloca(ret);
             let (size, _) = self.layout.size_align(ret);
@@ -3611,7 +3189,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// the value of a call of a builtin function
     fn builtin(&mut self, builtin: Builtin, e: ExprId, ty: TyId, args: &'a [Arg]) -> Option<V> {
         match builtin {
             Builtin::Some => {
@@ -3664,9 +3241,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 None
             }
             Builtin::Run => {
-                // a helper of a userspace test simulator
-                // (`HELPER_RUN`): it runs the program, named by its
-                // id, on the packet bytes at the address given
                 let target = args.first()?.value;
                 let &(program, damaged) = self.res.runs.get(target)?;
                 let packet = self.expr(args.get(1)?.value)?;
@@ -3678,8 +3252,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                     crate::HELPER_RUN,
                     u8::from(damaged)
                 ));
-                // the verdict is the variant index of the action enum of the
-                // program
+
                 let ll = self.ll(ty);
                 let slot = self.alloca(ty);
                 let tag = self.gep(&ll, &slot, "i32 0, i32 0");
@@ -3702,18 +3275,10 @@ impl<'a, 'm> FnGen<'a, 'm> {
         }
     }
 
-    /// `min(a, b)`, or `max` when `min` is false, without branches and exact
-    /// for every pair (Hacker's Delight, 2-12)
-    ///
-    /// A mask of ones when `a < b` selects with `xor` and `and`. The mask
-    /// goes through `llvm.bpf.passthrough`, otherwise LLVM recognizes `smin`
-    /// and lowers it to a branch.
     fn branchless(&mut self, a: &V, b: &V, min: bool) -> V {
         let int = self.int_ty(a.ty);
         let ll = self.ll(a.ty);
         if self.layout.optimize && int.bits() < 64 {
-            // narrower than a register: the difference of the values widened
-            // to 64 bits cannot overflow, and its sign says which is smaller
             let (a64, b64) = (self.widen64(a), self.widen64(b));
             let d = self.tmp();
             self.emit(format!("{d} = sub i64 {a64}, {b64}"));
@@ -3759,7 +3324,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         V { s: name, ty: a.ty }
     }
 
-    /// a value widened to 64 bits, by the signedness of its type
     fn widen64(&mut self, v: &V) -> String {
         let int = self.int_ty(v.ty);
         if int.bits() == 64 {
@@ -3771,7 +3335,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         name
     }
 
-    /// a 64-bit value cut to the width of `ty`
     fn narrow64(&mut self, wide: &str, ty: TyId) -> V {
         let bits = self.int_ty(ty).bits();
         if bits == 64 {
@@ -3782,12 +3345,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         V { s: name, ty }
     }
 
-    /// all ones if the 64-bit `x` is negative, zero otherwise
-    ///
-    /// Both `x` and the mask go through `llvm.bpf.passthrough`, otherwise
-    /// LLVM turns the use of the mask into a compare and a branch: knowing
-    /// how `x` is computed (`MAX - (c + 1)`, say), it rewrites the mask as
-    /// `c == MAX`.
     fn negative_mask(&mut self, x: &str) -> String {
         let passthrough = |this: &mut Self, value: &str| {
             let sequence = this.meta.passthrough();
@@ -3803,9 +3360,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         passthrough(self, &shifted)
     }
 
-    /// `saturating_add(a, b)` or `saturating_sub(a, b)` without branches:
-    /// `a ± b` in the type of `a`, or the bound of the type the exact result
-    /// goes past
     fn saturating(&mut self, a: &V, b: &V, add: bool) -> V {
         let int = self.int_ty(a.ty);
         let op = |this: &mut Self, instr: String| {
@@ -3815,11 +3369,9 @@ impl<'a, 'm> FnGen<'a, 'm> {
         };
         let arith = if add { "add" } else { "sub" };
         if int.bits() < 64 {
-            // narrower than a register: the exact result fits in 64 bits,
-            // and we clamp it to the type
             let (a64, b64) = (self.widen64(a), self.widen64(b));
             let mut r = op(self, format!("{arith} i64 {a64}, {b64}"));
-            // above the maximum, which an unsigned subtraction cannot be
+
             if int.signed() || add {
                 let max = int.max();
                 let gap = op(self, format!("sub i64 {max}, {r}"));
@@ -3828,7 +3380,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 let picked = op(self, format!("and i64 {diff}, {mask}"));
                 r = op(self, format!("xor i64 {r}, {picked}"));
             }
-            // below the minimum, which an unsigned addition cannot be
+
             if int.signed() || !add {
                 let min = int.min();
                 let gap = op(self, format!("sub i64 {r}, {min}"));
@@ -3839,12 +3391,12 @@ impl<'a, 'm> FnGen<'a, 'm> {
             }
             return self.narrow64(&r, a.ty);
         }
-        // 64 bits: the overflow comes from the signs (Hacker's Delight, 2-13)
+
         let (x, y) = (a.s.clone(), b.s.clone());
         let r = op(self, format!("{arith} i64 {x}, {y}"));
         let name = if !int.signed() {
             let not_x = op(self, format!("xor i64 {x}, -1"));
-            // the carry of `+`, or the borrow of `-`, in the top bit
+
             let carry = if add {
                 let both = op(self, format!("and i64 {x}, {y}"));
                 let either = op(self, format!("or i64 {x}, {y}"));
@@ -3875,8 +3427,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                 op(self, format!("and i64 {p}, {q}"))
             };
             let mask = self.negative_mask(&overflow);
-            // the bound passed: the minimum when `a` is negative, the maximum
-            // otherwise
+
             let sign = op(self, format!("ashr i64 {x}, 63"));
             let bound = op(self, format!("xor i64 {sign}, {}", i64::MAX));
             let diff = op(self, format!("xor i64 {r}, {bound}"));
@@ -3886,11 +3437,6 @@ impl<'a, 'm> FnGen<'a, 'm> {
         V { s: name, ty: a.ty }
     }
 
-    /// `print(s)`: `bpf_trace_printk` with the format string on the stack
-    ///
-    /// `s` is a string literal or an f-string. Each value in it becomes a
-    /// helper argument: integers and `bool`s as 64-bit words, `bytes[N]` as
-    /// a string. A format longer than [`MAX_FORMAT`] is an error.
     fn print(&mut self, call: ExprId, arg: ExprId) {
         let parts: Vec<Result<String, ExprId>> = match &self.data.body.exprs[arg] {
             Expr::Str(s) => vec![Ok(s.clone())],
@@ -3905,8 +3451,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
         };
         let mut format = String::new();
         let mut values = Vec::new();
-        // the stack buffers of this call and their sizes, whose lifetimes end
-        // after it
+
         let mut strings: Vec<(String, u64)> = Vec::new();
         for part in parts {
             match part {
@@ -3918,8 +3463,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
                     let (specifier, wide) = match *self.layout.kind(value.ty) {
                         TyKind::Int(int) if int.signed() => ("%lld", self.widen(&value, int)),
                         TyKind::Int(int) => ("%llu", self.widen(&value, int)),
-                        // `bytes[N]`: a copy ending in NUL, whose address the
-                        // helper reads as a string
+
                         TyKind::Array(_, len) => {
                             let buffer = self.stack_alloca(&format!("[{} x i8]", len + 1), 8);
                             self.emit(format!(
@@ -3971,8 +3515,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
         let buffer = self.tmp();
         self.allocas
             .push(format!("  {buffer} = alloca [{} x i8], align 8", words * 8));
-        // the buffers live only around the call. Knowing their lifetimes,
-        // LLVM gives the buffers of different `print`s the same stack.
+
         self.emit(format!(
             "call void @llvm.lifetime.start.p0(i64 {}, ptr {buffer})",
             words * 8
@@ -4003,12 +3546,7 @@ impl<'a, 'm> FnGen<'a, 'm> {
     }
 }
 
-// packets, kernel memory and maps
-// -------------------------
-
 impl FnGen<'_, '_> {
-    /// whether `e` is an integer field, wider than a byte, of a
-    /// `@network_order` struct, so stored big-endian
     fn swaps(&self, e: ExprId) -> bool {
         let Expr::Field { base, .. } = self.data.body.exprs[e] else {
             return false;
@@ -4029,8 +3567,6 @@ impl FnGen<'_, '_> {
             && matches!(self.layout.kind(self.res.expr_types[e]), TyKind::Int(int) if int.bits() > 8)
     }
 
-    /// an integer wider than a byte with its bytes swapped, between
-    /// big-endian and host order; any other value as it is
     fn byte_swap(&mut self, value: &V) -> V {
         let TyKind::Int(int) = *self.layout.kind(value.ty) else {
             return value.clone();
@@ -4050,14 +3586,6 @@ impl FnGen<'_, '_> {
         }
     }
 
-    /// pointers to the start and end of the packet, read from the context:
-    /// `xdp_md.data` and `data_end` (offsets 0 and 4), or `__sk_buff.data`
-    /// and `data_end` (76 and 80), as 32-bit fields the verifier turns into
-    /// packet pointers
-    ///
-    /// With `Layout::test_context` they are 64-bit words at offsets 0 and 8
-    /// instead, as the userspace interpreters want. The kernel would reject
-    /// that.
     fn packet_bounds(&mut self, context: &V) -> (String, String) {
         let kind = match self.layout.kind(context.ty) {
             TyKind::Struct(s) => self.an.struct_contexts.get(*s).copied(),
@@ -4093,12 +3621,6 @@ impl FnGen<'_, '_> {
         (start, end)
     }
 
-    /// `ctx.parse[H](offset)`: the address of the header at `offset`, or
-    /// null if the packet is too short
-    ///
-    /// We first bound the offset by [`MAX_PACKET_OFFSET`], because the
-    /// verifier needs a known range for a variable offset, then compare the
-    /// end of the header with the end of the packet.
     fn packet_parse(&mut self, context: &V, header: StructId, offset: &V, ty: TyId) -> V {
         let (data, data_end) = self.packet_bounds(context);
         let offset = self.convert(offset, IntTy::U64);
@@ -4118,16 +3640,14 @@ impl FnGen<'_, '_> {
         let short = self.label("short");
         let done = self.label("parsed");
         self.cond_br(&in_range, &check, &done);
-        // the predecessors of `done` are read after their branches, which
-        // may have opened new blocks
+
         let start_block = self.block.clone();
         self.place(check);
         let at = self.gep("i8", &data, &format!("i64 {}", offset.s));
         let end = self.gep("i8", &at, &format!("i64 {size}"));
         let beyond = self.tmp();
         self.emit(format!("{beyond} = icmp ugt ptr {end}, {data_end}"));
-        // the barrier keeps LLVM from turning the null test of the result
-        // into a 32-bit test of `data`, which the verifier rejects
+
         let opaque = self.tmp();
         self.emit(format!(
             "{opaque} = call ptr @llvm.bpf.passthrough.p0.p0(i32 0, ptr {at})"
@@ -4145,9 +3665,6 @@ impl FnGen<'_, '_> {
         V { s: result, ty }
     }
 
-    /// `ctx.parse[H](offset)?`: the address of the header, with an early
-    /// return of the program if the packet is too short. No null pointer is
-    /// built, so the verifier sees only the bounds checks.
     fn packet_checked(&mut self, context: &V, header: StructId, offset: &V) -> String {
         let (data, data_end) = self.packet_bounds(context);
         let offset = self.convert(offset, IntTy::U64);
@@ -4179,13 +3696,6 @@ impl FnGen<'_, '_> {
         at
     }
 
-    /// the value of a field of a kernel struct at `base`, or its address
-    ///
-    /// The offset is loaded from a relocation global, which the backend
-    /// turns into an immediate with a CO-RE record, so the loader adjusts it
-    /// to the target kernel. The field is then read directly or copied with
-    /// `bpf_probe_read_kernel` (`bpf_probe_read` without
-    /// `Layout::probe_read_kernel`), as the access says.
     fn kernel_read(&mut self, base: &V, access: &KernelAccess, ty: TyId) -> V {
         let global = self
             .meta
@@ -4218,7 +3728,6 @@ impl FnGen<'_, '_> {
         }
     }
 
-    /// `ctx.len()`: the length of the packet in bytes
     fn packet_len(&mut self, context: &V) -> V {
         let u32_ty = self.an_int(IntTy::U32);
         let is_tc = matches!(
@@ -4226,8 +3735,6 @@ impl FnGen<'_, '_> {
             TyKind::Struct(s) if self.an.struct_contexts.get(*s) == Some(&ContextKind::Tc)
         );
         if is_tc && !self.layout.test_context {
-            // `__sk_buff.len`, which counts non-linear data too; the
-            // difference of the bounds would not
             let field = self.gep("i8", &context.s, "i64 0");
             return self.load(&field, u32_ty);
         }
@@ -4237,8 +3744,7 @@ impl FnGen<'_, '_> {
         self.emit(format!("{b} = ptrtoint ptr {end} to i64"));
         let difference = self.tmp();
         self.emit(format!("{difference} = sub i64 {b}, {a}"));
-        // the barrier, an empty inline asm, keeps LLVM from narrowing the
-        // subtraction to 32 bits, which the verifier forbids on pointers
+
         let opaque = self.tmp();
         self.emit(format!(
             "{opaque} = call i64 asm \"\", \"=r,0\"(i64 {difference})"
@@ -4251,8 +3757,6 @@ impl FnGen<'_, '_> {
         }
     }
 
-    /// a slot holding `value`, zeroed first so the padding of a key is
-    /// deterministic, because the kernel hashes every byte
     fn zeroed_slot(&mut self, value: &V) -> String {
         let slot = self.alloca(value.ty);
         self.memset_zero(&slot, value.ty);
@@ -4260,13 +3764,10 @@ impl FnGen<'_, '_> {
         slot
     }
 
-    /// the LLVM symbol of a map
     fn map_symbol(&self, m: MapId) -> String {
         format!("@\"{}\"", self.an.package.maps[m].name.text)
     }
 
-    /// `bpf_map_lookup_elem`: the address of the value of the key at
-    /// `key_slot`, or null
     fn lookup(&mut self, m: MapId, key_slot: &str) -> String {
         let map = self.map_symbol(m);
         let result = self.tmp();
@@ -4276,7 +3777,6 @@ impl FnGen<'_, '_> {
         result
     }
 
-    /// `bpf_map_update_elem`, and whether it succeeded
     fn update(&mut self, m: MapId, key_slot: &str, value_slot: &str, flags: u64) -> String {
         let map = self.map_symbol(m);
         let result = self.tmp();
@@ -4288,7 +3788,6 @@ impl FnGen<'_, '_> {
         ok
     }
 
-    /// the value of a call of a map method
     fn map_call(&mut self, m: MapId, method: MapMethod, args: &[Arg], ty: TyId) -> Option<V> {
         let names: &[&str] = match method {
             MapMethod::GetOrInsert => &["key", "default"],
@@ -4344,9 +3843,6 @@ impl FnGen<'_, '_> {
                 boolean(name)
             }
             MapMethod::Count => {
-                // a helper of the userspace simulator
-                // (`HELPER_EVENT_COUNT`): the number of events of the
-                // ring buffer
                 let map = self.map_symbol(m);
                 let result = self.tmp();
                 self.emit(format!(
@@ -4356,9 +3852,6 @@ impl FnGen<'_, '_> {
                 Some(V { s: result, ty })
             }
             MapMethod::Last => {
-                // a helper of the userspace simulator
-                // (`HELPER_LAST_EVENT`): it copies the last event
-                // into a buffer and says whether there is one
                 let event_ty = self.an.maps[m].value;
                 let buffer = self.alloca(event_ty);
                 let (size, _) = self.layout.size_align(event_ty);
@@ -4379,8 +3872,6 @@ impl FnGen<'_, '_> {
                 Some(self.aggregate_value(ty, &[tag, event]))
             }
             MapMethod::TailCall => {
-                // the tail call only returns when there is no program at the
-                // index, and then the program goes on
                 let map = self.map_symbol(m);
                 let index = self.widen(&values[1], IntTy::U32);
                 let result = self.tmp();
@@ -4391,9 +3882,6 @@ impl FnGen<'_, '_> {
                 None
             }
             MapMethod::GetOrInsert => {
-                // look up; if absent insert the default, without overwriting
-                // an entry another CPU added meanwhile; look up again. A full
-                // map aborts the program.
                 let key = self.zeroed_slot(&values[0]);
                 let first = self.lookup(m, &key);
                 let first_block = self.block.clone();
@@ -4421,7 +3909,6 @@ impl FnGen<'_, '_> {
         }
     }
 
-    /// `map[index]` on an array map: a lookup with a `u32` key
     fn map_index(&mut self, m: MapId, index: ExprId, ty: TyId) -> Option<V> {
         let index = self.expr(index)?;
         let key = self.convert(&index, IntTy::U32);
@@ -4431,20 +3918,16 @@ impl FnGen<'_, '_> {
     }
 }
 
-/// how a loop may be unrolled, as its decorators say
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unroll {
-    /// `@unroll`: unrolled by us, or by LLVM when too long for us
     Always,
-    /// `@no_unroll`: unrolled neither by us nor by LLVM
+
     Never,
-    /// no decorator: unrolled when short and small
-    /// ([`FnGen::unrolled_count`])
+
     Auto,
 }
 
 impl Unroll {
-    /// what the decorators of a loop say; `@unroll` wins over `@no_unroll`
     fn of(decorators: &[Decorator]) -> Unroll {
         let has = |name: &str| decorators.iter().any(|d| d.name.to_string() == name);
         if has("unroll") {
@@ -4457,7 +3940,6 @@ impl Unroll {
     }
 }
 
-/// the name of the per-CPU array with the scratch of a program
 pub(crate) fn scratch_map(program: &str) -> String {
     format!("_vigil_scratch_{program}")
 }

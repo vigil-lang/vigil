@@ -1,16 +1,4 @@
-//! this module implements the lexer, in two passes: `logos` makes the raw
-//! tokens, then a layout pass adds `NEWLINE`, `INDENT` and `DEDENT` as in
-//! Python. The layout tokens are empty, so the tokens still cover the text
-//! exactly. Layout is a separate pass because it depends on open brackets
-//! and blank lines, which the `logos` patterns can't see.
-//!
-//! The layout rules:
-//! - a line break is a `NEWLINE`, except inside brackets or at the end of a
-//!   blank or comment-only line, where it is trivia
-//! - a deeper indentation opens a level (`INDENT`), a shallower one closes
-//!   levels (`DEDENT`) and must land on an open level
-//! - indentation is spaces only
-//! - the end of the file closes the last line and every open level
+//! The lexer: tokens, then the newline and indentation tokens of the layout.
 
 use logos::Logos;
 use rowan::{TextRange, TextSize};
@@ -19,15 +7,12 @@ use crate::SyntaxError;
 use crate::syntax_kind::SyntaxKind::{self, *};
 use vigil_diagnostics::codes;
 
-/// a token: its kind and the range it covers
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Token {
     pub kind: SyntaxKind,
     pub range: TextRange,
 }
 
-/// the tokens of `text`, covering it exactly, and the lexical and layout
-/// errors
 pub fn tokenize(text: &str) -> (Vec<Token>, Vec<SyntaxError>) {
     let mut errors = Vec::new();
     let raw = raw_tokens(text, &mut errors);
@@ -35,9 +20,6 @@ pub fn tokenize(text: &str) -> (Vec<Token>, Vec<SyntaxError>) {
     (tokens, errors)
 }
 
-/// the raw tokens from `logos`. A character that starts no token, or a
-/// string left open at the end of its line, gives an `ERROR_TOKEN` and an
-/// error, and lexing goes on
 fn raw_tokens(text: &str, errors: &mut Vec<SyntaxError>) -> Vec<Token> {
     let mut lexer = SyntaxKind::lexer(text);
     let mut tokens = Vec::new();
@@ -68,9 +50,7 @@ fn raw_tokens(text: &str, errors: &mut Vec<SyntaxError>) -> Vec<Token> {
             };
             errors.push(error);
         }
-        // the pattern accepts `0x_`, because `_` may separate digits. We
-        // report the missing digits here, so that it is not reported later
-        // as a literal too large for 128 bits
+
         if kind == INT
             && let Some((prefix, digits)) = based_digits(lexer.slice())
             && digits.chars().all(|c| c == '_')
@@ -87,7 +67,6 @@ fn raw_tokens(text: &str, errors: &mut Vec<SyntaxError>) -> Vec<Token> {
     tokens
 }
 
-/// a list of widths, as `0, 4 or 8`
 fn or_list(widths: &[usize]) -> String {
     match widths {
         [] => String::new(),
@@ -99,7 +78,6 @@ fn or_list(widths: &[usize]) -> String {
     }
 }
 
-/// a help for a character that other languages use
 fn character_help(slice: &str) -> Option<&'static str> {
     Some(match slice {
         ";" => "remove the `;`: a statement ends at the end of its line",
@@ -109,31 +87,25 @@ fn character_help(slice: &str) -> Option<&'static str> {
     })
 }
 
-/// the prefix and the digits of an integer with a base prefix (`0x`, `0b`,
-/// `0o`), `None` for a decimal one
 fn based_digits(int: &str) -> Option<(&str, &str)> {
     ["0x", "0b", "0o"]
         .into_iter()
         .find_map(|p| int.strip_prefix(p).map(|digits| (p, digits)))
 }
 
-/// an offset as `rowan` stores it
 fn size(n: usize) -> TextSize {
     TextSize::try_from(n).expect("source files are limited to 4 GiB")
 }
 
-/// the state of the layout pass
 struct Layout<'a> {
     text: &'a str,
     errors: &'a mut Vec<SyntaxError>,
     out: Vec<Token>,
-    /// widths of the open indentation levels, innermost last. The bottom
-    /// one, 0, is never closed
+
     levels: Vec<usize>,
-    /// number of open brackets of both kinds. Inside them, line breaks and
-    /// indentation are trivia
+
     brackets: usize,
-    /// true at the start of a logical line (or before any token)
+
     at_line_start: bool,
 }
 
@@ -149,7 +121,6 @@ impl<'a> Layout<'a> {
         }
     }
 
-    /// the raw tokens with the layout tokens added
     fn run(mut self, raw: &[Token]) -> Vec<Token> {
         let mut i = 0;
         while i < raw.len() {
@@ -170,8 +141,7 @@ impl<'a> Layout<'a> {
                     self.brackets += 1;
                     self.push(token.kind, token.range);
                 }
-                // a stray closing bracket is reported by the parser, here we
-                // only avoid an underflow
+
                 R_PAREN | R_BRACK => {
                     self.brackets = self.brackets.saturating_sub(1);
                     self.push(token.kind, token.range);
@@ -181,8 +151,6 @@ impl<'a> Layout<'a> {
             i += 1;
         }
 
-        // closing the last line and the open levels, because a file may
-        // not end with a line break
         let end = TextRange::empty(size(self.text.len()));
         if !self.at_line_start {
             self.push(NEWLINE, end);
@@ -193,10 +161,6 @@ impl<'a> Layout<'a> {
         self.out
     }
 
-    /// the index of the first token of the next logical line, from a line
-    /// start at `i`. Blank and comment-only lines become trivia and the
-    /// indentation gives its `INDENT` or `DEDENT`s. Returns `raw.len()` if
-    /// no logical line is left
     fn line_start(&mut self, raw: &[Token], mut i: usize) -> usize {
         loop {
             let indent = match raw.get(i) {
@@ -205,8 +169,6 @@ impl<'a> Layout<'a> {
             };
             let content = i + usize::from(indent.is_some());
             match raw.get(content).map(|t| t.kind) {
-                // a blank or comment-only line, or the end of the file: all
-                // trivia, and its indentation doesn't count
                 None | Some(LINE_BREAK) | Some(COMMENT) => {
                     let line_end = raw[content..]
                         .iter()
@@ -238,8 +200,6 @@ impl<'a> Layout<'a> {
         }
     }
 
-    /// the width of an indentation and whether it has tabs. A tab is
-    /// reported and counts as one column, any other width would be a guess
     fn indent_width(&mut self, range: TextRange) -> (usize, bool) {
         let ws = &self.text[range];
         let tabs = ws.contains('\t');
@@ -254,8 +214,6 @@ impl<'a> Layout<'a> {
         (ws.chars().filter(|&c| c == ' ' || c == '\t').count(), tabs)
     }
 
-    /// emitting the `INDENT` or `DEDENT`s that go from the open levels to an
-    /// indentation of `width`, the width of the whitespace `ws`
     fn indent_to(&mut self, width: usize, tabs: bool, ws: TextRange) {
         let here = TextRange::empty(ws.end());
         let open = self.levels.clone();
@@ -269,9 +227,7 @@ impl<'a> Layout<'a> {
             self.levels.pop();
             self.push(DEDENT, here);
         }
-        // a width between two open levels: the line stays at the level it
-        // dedented to. No error when there are tabs, because they were
-        // already reported and are likely the cause
+
         if width != *self.levels.last().unwrap() && !tabs {
             self.errors.push(SyntaxError::new(
                 codes::INCONSISTENT_INDENTATION,
@@ -291,8 +247,6 @@ impl<'a> Layout<'a> {
 mod tests {
     use super::*;
 
-    /// the significant tokens of an error-free text, by kind, with the text
-    /// of names and integers
     fn kinds(text: &str) -> String {
         let (tokens, errors) = tokenize(text);
         assert!(errors.is_empty(), "{errors:?}");

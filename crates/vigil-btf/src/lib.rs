@@ -1,21 +1,12 @@
-//! this crate reads BTF, the BPF Type Format, which is how a Vigil program
-//! imports a kernel struct from `/sys/kernel/btf/vmlinux`. The main queries
-//! are [`Btf::find_composite`], [`Btf::find_member`] and [`Btf::size`].
-//!
-//! We decode only what Vigil needs: names, sizes, members and offsets,
-//! pointers, arrays, typedefs and qualifiers. Functions, prototypes, data
-//! sections and declaration tags become [`Type::Other`], but they still take
-//! an id.
+//! Reader of BTF, the BPF Type Format, for the kernel types imported with from
+//! kernel import.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 
-/// the default location of the kernel BTF
 pub const VMLINUX: &str = "/sys/kernel/btf/vmlinux";
 
-/// a BTF type, as far as we decode it. A `u32` in a variant is the id of
-/// another type of the same [`Btf`]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Type {
     Void,
@@ -37,7 +28,7 @@ pub enum Type {
         size: u32,
         signed: bool,
     },
-    /// a forward declaration of a struct or union
+
     Fwd {
         name: String,
         union: bool,
@@ -46,46 +37,38 @@ pub enum Type {
         name: String,
         ty: u32,
     },
-    /// `volatile`, `const`, `restrict` or a type tag. [`Btf::resolve`] looks
-    /// through them
+
     Qualifier(u32),
     Float {
         size: u32,
     },
-    /// a global variable, in an object file the maps of `.maps`
+
     Var {
         name: String,
         ty: u32,
     },
-    /// a function, prototype, data section or declaration tag, kept only so
-    /// the following ids stay right
+
     Other,
 }
 
-/// the body of a struct or union
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Composite {
-    /// `None` when anonymous
     pub name: Option<String>,
-    /// size in bytes
+
     pub size: u32,
     pub members: Vec<Member>,
 }
 
-/// a member of a struct or union
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
-    /// `None` for an anonymous member, whose members are reached directly
-    /// (see [`Btf::find_member`])
     pub name: Option<String>,
     pub ty: u32,
-    /// offset in bits from the start of the enclosing type
+
     pub bit_offset: u32,
-    /// bitfield width in bits, zero if not a bitfield
+
     pub bitfield_size: u32,
 }
 
-/// why a blob could not be read, as a message for the user
 #[derive(Debug, PartialEq, Eq)]
 pub struct Error(String);
 
@@ -97,20 +80,12 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// the types of a BTF blob
-///
-/// a type id indexes `types`. We put `void` at id 0, since BTF does not
-/// encode it, so the ids need no adjustment.
 #[derive(Debug)]
 pub struct Btf {
     types: Vec<Type>,
-    /// the type of each name. A complete struct or union wins over an
-    /// incomplete one, and a struct or union over a typedef
+
     names: HashMap<String, u32>,
 }
-
-// kinds of type records, as in the kernel `include/uapi/linux/btf.h`
-// -------------------------
 
 const KIND_INT: u32 = 1;
 const KIND_PTR: u32 = 2;
@@ -132,7 +107,6 @@ const KIND_DECL_TAG: u32 = 17;
 const KIND_TYPE_TAG: u32 = 18;
 const KIND_ENUM64: u32 = 19;
 
-/// a cursor over the type section, in little-endian 32-bit words
 struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -148,15 +122,12 @@ impl Reader<'_> {
         Ok(u32::from_le_bytes(word.try_into().unwrap()))
     }
 
-    /// skipping words. A skip past the end shows up in the next read, or
-    /// ends the loop of [`Btf::parse`]
     fn skip(&mut self, words: usize) {
         self.at += 4 * words;
     }
 }
 
 impl Btf {
-    /// reading the BTF in a file, like [`VMLINUX`]
     pub fn from_file(path: impl AsRef<Path>) -> Result<Btf, Error> {
         let path = path.as_ref();
         let bytes = std::fs::read(path)
@@ -164,12 +135,6 @@ impl Btf {
         Btf::parse(&bytes)
     }
 
-    /// parsing a BTF blob
-    ///
-    /// a 24-byte header, then the type records and the strings, at offsets
-    /// from the end of the header. Each record is three words (name, info,
-    /// size or type) and data depending on kind and `vlen`. We assume
-    /// little-endian, as on both architectures Vigil targets.
     pub fn parse(bytes: &[u8]) -> Result<Btf, Error> {
         let word = |at: usize| -> Result<u32, Error> {
             bytes
@@ -189,7 +154,7 @@ impl Btf {
                 .ok_or_else(|| Error("BTF section out of bounds".into()))
         };
         let strings = section(str_off, str_len)?;
-        // offset 0 is the empty string, an absent name
+
         let string = |offset: u32| -> Option<String> {
             let start = offset as usize;
             if start == 0 || start >= strings.len() {
@@ -212,8 +177,6 @@ impl Btf {
             let kind = (info >> 24) & 0x1f;
             let kind_flag = info >> 31 == 1;
             let ty = match kind {
-                // flags in the top byte of the encoding: 1 signed, 2 char,
-                // 4 bool
                 KIND_INT => {
                     let encoding = reader.u32()?;
                     Type::Int {
@@ -230,8 +193,7 @@ impl Btf {
                     let len = reader.u32()?;
                     Type::Array { element, len }
                 }
-                // with the kind flag, the offset word has the bitfield width
-                // in its top byte and the bit offset below
+
                 KIND_STRUCT | KIND_UNION => {
                     let mut members = Vec::with_capacity(vlen);
                     for _ in 0..vlen {
@@ -314,10 +276,6 @@ impl Btf {
             types.push(ty);
         }
 
-        // creating the table of names. Structs and unions go first, a
-        // complete one replacing an incomplete one, then typedefs fill only
-        // the free names. Forward declarations never enter, `find_composite`
-        // reaches them only through a typedef
         let mut names = HashMap::new();
         for (id, ty) in types.iter().enumerate() {
             let name = match ty {
@@ -339,23 +297,18 @@ impl Btf {
         Ok(Btf { types, names })
     }
 
-    /// the type of an id, `void` past the end
     pub fn get(&self, id: u32) -> &Type {
         self.types.get(id as usize).unwrap_or(&Type::Void)
     }
 
-    /// the number of type ids, `void` included
     pub fn len(&self) -> usize {
         self.types.len()
     }
 
-    /// is there nothing but `void`?
     pub fn is_empty(&self) -> bool {
         self.types.len() <= 1
     }
 
-    /// the type behind typedefs and qualifiers. We stop after 64 steps,
-    /// because a malformed blob can have a cycle
     pub fn resolve(&self, mut id: u32) -> u32 {
         for _ in 0..64 {
             match self.get(id) {
@@ -366,8 +319,6 @@ impl Btf {
         id
     }
 
-    /// the struct or union of a name, through typedefs. A forward declaration
-    /// gives the complete type of the same name, if any
     pub fn find_composite(&self, name: &str) -> Option<u32> {
         let id = self.resolve(*self.names.get(name)?);
         match self.get(id) {
@@ -377,8 +328,6 @@ impl Btf {
         }
     }
 
-    /// the struct or union behind a type and its id. A forward declaration is
-    /// completed by name
     pub fn composite(&self, id: u32) -> Option<(u32, &Composite)> {
         let id = self.resolve(id);
         match self.get(id) {
@@ -398,8 +347,6 @@ impl Btf {
         matches!(self.get(self.resolve(id)), Type::Union(_))
     }
 
-    /// the size of a type in bytes. Pointers are 8 bytes on every Vigil
-    /// target, and types without a size (like `void`) give 0
     pub fn size(&self, id: u32) -> u32 {
         match self.get(self.resolve(id)) {
             Type::Int { size, .. } | Type::Enum { size, .. } | Type::Float { size } => *size,
@@ -410,11 +357,6 @@ impl Btf {
         }
     }
 
-    /// looking up a member by name, also inside anonymous members as C does.
-    /// It returns the path of member indices, the member and its byte offset
-    ///
-    /// for a bitfield the offset is the byte of its first bit, the bit
-    /// offset is in the [`Member`]
     pub fn find_member(&self, composite: u32, name: &str) -> Option<(Vec<u32>, Member, u32)> {
         let (_, c) = self.composite(composite)?;
         for (i, member) in c.members.iter().enumerate() {
@@ -434,8 +376,6 @@ impl Btf {
         None
     }
 
-    /// the C name of a type for messages, like `struct s *` or `int[4]`,
-    /// without qualifiers
     pub fn name(&self, id: u32) -> String {
         match self.get(id) {
             Type::Void => "void".into(),
@@ -459,12 +399,10 @@ impl Btf {
 mod tests {
     use super::*;
 
-    /// a hand written blob with `int`, `struct s { int a; struct s *next;
-    /// union { int b; }; }` and `typedef struct s s_t`
     fn sample() -> Vec<u8> {
         let mut strings = b"\0int\0s\0a\0next\0b\0s_t\0".to_vec();
         strings.push(0);
-        // the offset of a name in `strings`
+
         let name = |s: &str| -> u32 {
             let bytes = s.as_bytes();
             strings
@@ -474,23 +412,22 @@ mod tests {
                 + 1
         };
         let mut types: Vec<u32> = Vec::new();
-        // 1: int
+
         types.extend([name("int"), KIND_INT << 24, 4, (1 << 24) | 32]);
-        // 2: struct s, 3 members, size 24
+
         types.extend([name("s"), (KIND_STRUCT << 24) | 3, 24]);
         types.extend([name("a"), 1, 0]);
         types.extend([name("next"), 3, 64]);
         types.extend([0, 4, 128]);
-        // 3: pointer to struct s
+
         types.extend([0, KIND_PTR << 24, 2]);
-        // 4: anonymous union { int b; }
+
         types.extend([0, (KIND_UNION << 24) | 1, 4]);
         types.extend([name("b"), 1, 0]);
-        // 5: typedef s_t
+
         types.extend([name("s_t"), KIND_TYPEDEF << 24, 2]);
         let type_bytes: Vec<u8> = types.iter().flat_map(|w| w.to_le_bytes()).collect();
-        // the header: magic, version 1, no flags, its length, then offsets
-        // and lengths of the two sections
+
         let mut blob = Vec::new();
         blob.extend(0xeb9fu16.to_le_bytes());
         blob.extend([1, 0]);
@@ -513,7 +450,7 @@ mod tests {
         let (path, member, offset) = btf.find_member(s, "next").unwrap();
         assert_eq!((path, offset), (vec![1], 8));
         assert_eq!(btf.name(member.ty), "struct s *");
-        // `b` is in the anonymous union, the third member
+
         let (path, _, offset) = btf.find_member(s, "b").unwrap();
         assert_eq!((path, offset), (vec![2, 0], 16));
         assert!(btf.find_member(s, "missing").is_none());
@@ -524,7 +461,6 @@ mod tests {
         assert!(Btf::parse(b"\x7fELF and more bytes here....").is_err());
     }
 
-    /// skipped on a machine without kernel BTF
     #[test]
     fn reads_the_running_kernel() {
         let Ok(btf) = Btf::from_file(VMLINUX) else {

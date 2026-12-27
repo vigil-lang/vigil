@@ -1,70 +1,10 @@
-//! this module defines the grammar of Vigil, as recursive-descent functions
-//! over a [`Parser`]:
-//!
-//! ```text
-//! file         = item*
-//! item         = decorator* ( import | fn_def | struct_def | enum_def
-//!                | protocol_def | map_decl | event_decl | const_def
-//!                | type_alias )
-//! decorator    = "@" path arg_list? NEWLINE
-//! import       = "from" path "import" ( "(" names ")" | names ) NEWLINE
-//!              | "import" path ( "as" NAME )? NEWLINE
-//! names        = ( NAME ( "as" NAME )? ),*
-//! fn_def       = "comptime"? "def" NAME generic_params? params
-//!                ( "->" type )? ":" block
-//! struct_def   = "struct" NAME generic_params? bases? ":" members
-//! enum_def     = "enum" NAME generic_params? bases? ":" members
-//! protocol_def = "protocol" NAME generic_params? bases? ":" members
-//! bases        = "(" type,* ")"
-//! members      = NEWLINE INDENT member+ DEDENT | "pass" NEWLINE
-//! member       = NAME ":" type NEWLINE                (struct field)
-//!              | NAME ( "(" type,* ")" )? NEWLINE     (enum variant)
-//!              | decorator* fn_def | "pass" NEWLINE
-//! map_decl     = "map" NAME ":" type arg_list? NEWLINE  ("event" alike)
-//! const_def    = "const" NAME ( ":" type )? "=" expr NEWLINE
-//! type_alias   = "type" NAME generic_params? "=" type NEWLINE
-//! generic_params = "[" ( NAME ( ":" type )? ),* "]"
-//! params       = "(" ( NAME ( ":" type )? ( "=" expr )? ),* ")"
-//! type         = path ( "[" ( type | expr ),* "]" )? ( "?" | "[" expr "]" )*
-//!
-//! block        = NEWLINE INDENT stmt+ DEDENT | simple_stmt
-//! stmt         = if_stmt | decorator* for_stmt | decorator* while_stmt
-//!              | match_stmt | "comptime" ":" block | simple_stmt
-//! simple_stmt  = ( "return" expr? | "break" | "continue" | "pass"
-//!                | exprs "=" exprs
-//!                | expr ( ":" type ( "=" expr )? | AUG_OP expr )? ) NEWLINE
-//! exprs        = expr ( "," expr )*
-//! if_stmt      = "if" expr ":" block ( "elif" expr ":" block )*
-//!                ( "else" ":" block )?
-//! for_stmt     = "for" NAME "in" expr ":" block
-//! while_stmt   = "while" expr ":" block
-//! match_stmt   = "match" expr ":" NEWLINE INDENT
-//!                ( "case" pattern ( "if" expr )? ":" block )+ DEDENT
-//!
-//! expr         = precedence climbing over, from loosest to tightest:
-//!                or, and, not, comparisons, |, ^, &, << >>, + -, * / // %,
-//!                unary - ~, postfix call/index/field/?
-//! arg_list     = "(" ( ( NAME "=" )? expr ),* ")"
-//! pattern      = "_" | "-"? literal | NAME | path | path "(" pattern,* ")"
-//!              | pattern ( "|" pattern )+
-//! ```
-//!
-//! `x,*` is a comma-separated list with an optional trailing comma.
-//! `protocol`, `map`, `event` and `type` are keywords only at the start of
-//! an item, followed by a name.
-//!
-//! Error recovery: a rule that doesn't find what it expects reports it and
-//! returns, and the caller goes on as if the part were there. Input that
-//! makes no sense is skipped to the end of the line (and its indented
-//! block) by [`skip_line`]. Every loop goes through [`progress`] or
-//! [`delimited`], so no loop can spin in place.
+//! The grammar of Vigil, as recursive-descent functions.
 
 use rowan::TextRange;
 
 use crate::parser::{MarkClosed, Parser};
 use crate::syntax_kind::SyntaxKind::{self, *};
 
-/// a whole file: items until the end of the input
 pub(crate) fn source_file(p: &mut Parser) {
     let m = p.open();
     while !p.eof() {
@@ -73,12 +13,10 @@ pub(crate) fn source_file(p: &mut Parser) {
     p.close(m, SOURCE_FILE);
 }
 
-/// a lone expression, for interpolations of format strings. Anything after
-/// it is an error, kept in an `ERROR` node
 pub(crate) fn expression_root(p: &mut Parser) {
     let m = p.open();
     expr(p);
-    // the `NEWLINE` the lexer adds at the end of the text
+
     p.eat(NEWLINE);
     if !p.eof() {
         let rest = p.open();
@@ -91,11 +29,6 @@ pub(crate) fn expression_root(p: &mut Parser) {
     p.close(m, SOURCE_FILE);
 }
 
-// items
-// -------------------------
-
-/// an item with its decorators, which go inside the item's node. The kind
-/// is known only after the decorators
 fn item(p: &mut Parser) {
     let m = p.open();
     let errors = p.error_count();
@@ -107,8 +40,7 @@ fn item(p: &mut Parser) {
         DEF_KW | COMPTIME_KW => fn_def(p),
         STRUCT_KW => owner_def(p, STRUCT_KW, STRUCT_DEF),
         ENUM_KW => owner_def(p, ENUM_KW, ENUM_DEF),
-        // a contextual keyword must be followed by a name, otherwise it is
-        // an ordinary name and can't start an item
+
         IDENT if p.at_contextual("protocol") && p.nth(1) == IDENT => {
             owner_def(p, PROTOCOL_KW, PROTOCOL_DEF)
         }
@@ -121,7 +53,7 @@ fn item(p: &mut Parser) {
             skip_block(p);
             ERROR
         }
-        // a bad decorator that took the rest of the file, already reported
+
         EOF if p.error_count() > errors => ERROR,
         _ => {
             if p.error_expected("an item")
@@ -136,8 +68,6 @@ fn item(p: &mut Parser) {
     p.close(m, kind);
 }
 
-/// a help for a line that starts no item, when it looks like a function of
-/// another language or a statement
 fn item_help(p: &Parser) -> Option<String> {
     let word = p.nth_text(0);
     if p.at(IDENT) && matches!(word, "fn" | "func" | "function" | "fun") {
@@ -153,7 +83,6 @@ fn item_help(p: &Parser) -> Option<String> {
     ))
 }
 
-/// the error of a line indented more than the line before it
 fn unexpected_indentation(p: &mut Parser) {
     let range = p.indentation_range();
     p.error_at(
@@ -163,10 +92,9 @@ fn unexpected_indentation(p: &mut Parser) {
     );
 }
 
-/// `@path(args)`, on its own line
 fn decorator(p: &mut Parser) {
     let m = p.open();
-    p.advance(); // `@`
+    p.advance();
     path(p);
     if p.at(L_PAREN) {
         arg_list(p);
@@ -175,8 +103,6 @@ fn decorator(p: &mut Parser) {
     p.close(m, DECORATOR);
 }
 
-/// `import path as alias` or `from path import names`. The names may be in
-/// parentheses, to span several lines
 fn import(p: &mut Parser) -> SyntaxKind {
     if p.eat(IMPORT_KW) {
         path(p);
@@ -184,7 +110,7 @@ fn import(p: &mut Parser) -> SyntaxKind {
             name(p);
         }
     } else {
-        p.advance(); // `from`
+        p.advance();
         path(p);
         p.expect(IMPORT_KW);
         if p.eat(L_PAREN) {
@@ -209,8 +135,6 @@ fn import_name(p: &mut Parser) {
     p.close(m, IMPORT_NAME);
 }
 
-/// a function definition, from `comptime` or `def`. The caller opens and
-/// closes its node, so the decorators are inside
 fn fn_def(p: &mut Parser) -> SyntaxKind {
     p.eat(COMPTIME_KW);
     p.expect(DEF_KW);
@@ -234,8 +158,6 @@ fn fn_def(p: &mut Parser) -> SyntaxKind {
     FN_DEF
 }
 
-/// `struct`, `enum` and `protocol`: a header and members. We remap the
-/// keyword because `protocol` is lexed as a name
 fn owner_def(p: &mut Parser, keyword: SyntaxKind, kind: SyntaxKind) -> SyntaxKind {
     p.advance_remap(keyword);
     name(p);
@@ -255,8 +177,6 @@ fn owner_def(p: &mut Parser, keyword: SyntaxKind, kind: SyntaxKind) -> SyntaxKin
     kind
 }
 
-/// the members of an owner: an indented block, or `pass` on the header line
-/// (`struct S(Model): pass`)
 fn members(p: &mut Parser, owner: SyntaxKind) {
     let m = p.open();
     if p.at(PASS_KW) {
@@ -275,8 +195,6 @@ fn members(p: &mut Parser, owner: SyntaxKind) {
     p.close(m, MEMBER_LIST);
 }
 
-/// one member: fields in a struct, variants in an enum, methods in all
-/// three. Only a method may be decorated
 fn member(p: &mut Parser, owner: SyntaxKind) {
     let m = p.open();
     let decorated = p.at(AT);
@@ -292,7 +210,7 @@ fn member(p: &mut Parser, owner: SyntaxKind) {
         }
         IDENT if !decorated && owner == STRUCT_DEF && p.nth(1) == COLON => {
             name(p);
-            p.advance(); // `:`
+            p.advance();
             type_(p);
             expect_newline(p);
             FIELD
@@ -310,7 +228,7 @@ fn member(p: &mut Parser, owner: SyntaxKind) {
             expect_newline(p);
             VARIANT
         }
-        // `x u32`, a field without its `:`
+
         IDENT if !decorated && owner == STRUCT_DEF && p.nth(1) == IDENT => {
             p.advance();
             p.error_expected_labeled("`:`", "expected `:` between the field name and its type");
@@ -330,7 +248,6 @@ fn member(p: &mut Parser, owner: SyntaxKind) {
     p.close(m, kind);
 }
 
-/// a `map` or an `event` declaration, they have the same shape
 fn map_decl(p: &mut Parser, keyword: SyntaxKind, kind: SyntaxKind) -> SyntaxKind {
     p.advance_remap(keyword);
     name(p);
@@ -367,11 +284,9 @@ fn type_alias(p: &mut Parser) -> SyntaxKind {
     TYPE_ALIAS
 }
 
-/// `[T, N: u32]`: type parameters with an optional bound and constant
-/// parameters with their type. Here they look the same
 fn generic_params(p: &mut Parser) {
     let m = p.open();
-    p.advance(); // `[`
+    p.advance();
     delimited(p, R_BRACK, |p| {
         let m = p.open();
         name(p);
@@ -385,14 +300,13 @@ fn generic_params(p: &mut Parser) {
 
 fn params(p: &mut Parser) {
     let m = p.open();
-    p.advance(); // `(`
+    p.advance();
     delimited(p, R_PAREN, |p| {
         let m = p.open();
         name(p);
         if p.eat(COLON) {
             type_(p);
         } else if p.at(IDENT) {
-            // `x u32`, the list then skips to its `)`
             p.error_expected_labeled("`:`", "expected `:` between the parameter and its type");
         }
         if p.eat(EQ) {
@@ -403,10 +317,6 @@ fn params(p: &mut Parser) {
     p.close(m, PARAM_LIST);
 }
 
-// names and paths
-// -------------------------
-
-/// a name being defined
 fn name(p: &mut Parser) {
     if p.at(IDENT) {
         let m = p.open();
@@ -417,7 +327,6 @@ fn name(p: &mut Parser) {
     }
 }
 
-/// a name being used
 fn name_ref(p: &mut Parser) {
     if p.at(IDENT) {
         let m = p.open();
@@ -428,8 +337,6 @@ fn name_ref(p: &mut Parser) {
     }
 }
 
-/// a dotted path, `std.net` or `XdpAction.DROP`. A dot without a name after
-/// it is left to the caller
 fn path(p: &mut Parser) {
     let m = p.open();
     name_ref(p);
@@ -440,10 +347,6 @@ fn path(p: &mut Parser) {
     p.close(m, PATH);
 }
 
-// types
-// -------------------------
-
-/// a type. Nothing is consumed if the current token can't start one
 fn type_(p: &mut Parser) {
     if !p.at(IDENT) {
         p.error_expected("a type");
@@ -455,9 +358,7 @@ fn type_(p: &mut Parser) {
         generic_args(p);
     }
     let mut ty = p.close(m, PATH_TYPE);
-    // `T?` and `T[N]` wrap the type so far. The first bracket was already
-    // taken as generic arguments, so `u8[4]` is a `PATH_TYPE` with argument
-    // `4`, and `u8[4][2]` an array of two `u8[4]`
+
     loop {
         if p.at(QUESTION) {
             let m = p.open_before(ty);
@@ -482,10 +383,9 @@ fn type_(p: &mut Parser) {
     }
 }
 
-/// `[...]` after a path, each argument a type or a constant expression
 fn generic_args(p: &mut Parser) {
     let m = p.open();
-    p.advance(); // `[`
+    p.advance();
     delimited(p, R_BRACK, |p| {
         let m = p.open();
         if type_arg_ahead(p) {
@@ -499,10 +399,6 @@ fn generic_args(p: &mut Parser) {
     p.close(m, GENERIC_ARG_LIST);
 }
 
-/// do the tokens ahead form a type (a path, generic arguments, `?`s) up to
-/// the end of the argument? Otherwise (`4`, `N * 2`) it is a constant
-/// expression. A name alone is taken as a type, later phases fix it if it
-/// is a constant. We use [`Parser::peek`] here, which spends no fuel
 fn type_arg_ahead(p: &Parser) -> bool {
     if p.peek(0) != IDENT {
         return false;
@@ -533,11 +429,6 @@ fn type_arg_ahead(p: &Parser) -> bool {
     }
 }
 
-// statements
-// -------------------------
-
-/// the body of a compound statement or a function: an indented block, or a
-/// simple statement on the same line (`if n == 3: break`)
 fn block(p: &mut Parser) {
     let m = p.open();
     if p.at(NEWLINE) {
@@ -557,7 +448,6 @@ fn block(p: &mut Parser) {
     p.close(m, BLOCK);
 }
 
-/// a statement. Only loops may be decorated
 fn stmt(p: &mut Parser) {
     match p.current() {
         AT => {
@@ -605,11 +495,9 @@ fn stmt(p: &mut Parser) {
     }
 }
 
-/// a statement on one logical line. We parse an expression first, then `=`,
-/// `:` or an augmented operator after it makes an assignment
 fn simple_stmt(p: &mut Parser) {
     let m = p.open();
-    // `let x = ...`, from another language
+
     let declared = (p.at_contextual("let") || p.at_contextual("var")) && p.nth(1) == IDENT;
     let declared = declared.then(|| p.nth_text(1));
     let kind = match p.current() {
@@ -640,7 +528,7 @@ fn simple_stmt(p: &mut Parser) {
                     expr_list(p);
                     ASSIGN_STMT
                 }
-                // a tuple can only be the target of a plain `=`
+
                 _ if tuple => {
                     p.error_expected("`=` after the targets of an assignment");
                     EXPR_STMT
@@ -685,7 +573,6 @@ fn simple_stmt(p: &mut Parser) {
     p.close(m, kind);
 }
 
-/// `pass`, as the members of an owner
 fn pass_stmt(p: &mut Parser) {
     let m = p.open();
     p.advance();
@@ -695,7 +582,7 @@ fn pass_stmt(p: &mut Parser) {
 
 fn if_stmt(p: &mut Parser) {
     let m = p.open();
-    p.advance(); // `if`
+    p.advance();
     expr(p);
     header_colon(p);
     block(p);
@@ -725,10 +612,8 @@ fn if_stmt(p: &mut Parser) {
 }
 
 fn for_stmt(p: &mut Parser) -> SyntaxKind {
-    p.advance(); // `for`
+    p.advance();
     if !p.at(IDENT) {
-        // `for (i = 0; ...)`, from another language. The rest of the
-        // header would only give more errors
         if p.error_expected(&IDENT.describe()) {
             p.help("a loop over a range is written `for i in range(n):`");
         }
@@ -744,18 +629,16 @@ fn for_stmt(p: &mut Parser) -> SyntaxKind {
 }
 
 fn while_stmt(p: &mut Parser) -> SyntaxKind {
-    p.advance(); // `while`
+    p.advance();
     expr(p);
     header_colon(p);
     block(p);
     WHILE_STMT
 }
 
-/// `match`, whose block has only `case` arms. Anything else is skipped one
-/// line at a time
 fn match_stmt(p: &mut Parser) {
     let m = p.open();
-    p.advance(); // `match`
+    p.advance();
     expr(p);
     header_colon(p);
     if p.expect(NEWLINE) && p.expect(INDENT) {
@@ -776,7 +659,7 @@ fn match_stmt(p: &mut Parser) {
 
 fn match_arm(p: &mut Parser) {
     let m = p.open();
-    p.advance(); // `case`
+    p.advance();
     pattern(p);
     if p.eat(IF_KW) {
         expr(p);
@@ -786,10 +669,6 @@ fn match_arm(p: &mut Parser) {
     p.close(m, MATCH_ARM);
 }
 
-// expressions
-// -------------------------
-
-/// can a token of this kind start an expression?
 fn starts_expr(kind: SyntaxKind) -> bool {
     matches!(
         kind,
@@ -809,17 +688,10 @@ fn starts_expr(kind: SyntaxKind) -> bool {
     )
 }
 
-/// the binding power of the operand of `not`, between `and` and comparisons:
-/// `not a == b` is `not (a == b)`, `not a and b` is `(not a) and b`, as in
-/// Python
 const NOT_BP: u8 = 5;
-/// the binding power of the operand of unary `-` and `~`, above every binary
-/// operator: `-a * b` is `(-a) * b`. Postfix binds tighter, `-a.b` is
-/// `-(a.b)`
+
 const UNARY_BP: u8 = 21;
 
-/// the left and right binding powers of a binary operator. The right one is
-/// greater, so every operator is left associative
 fn infix_bp(kind: SyntaxKind) -> Option<(u8, u8)> {
     Some(match kind {
         OR_KW => (1, 2),
@@ -835,13 +707,10 @@ fn infix_bp(kind: SyntaxKind) -> Option<(u8, u8)> {
     })
 }
 
-/// an expression
 pub(crate) fn expr(p: &mut Parser) {
     expr_bp(p, 0);
 }
 
-/// an expression or a `TUPLE_EXPR` `a, b, ...`, for both sides of an
-/// assignment. Returns true for a tuple
 fn expr_list(p: &mut Parser) -> bool {
     let Some(first) = expr_bp(p, 0) else {
         return false;
@@ -857,9 +726,6 @@ fn expr_list(p: &mut Parser) -> bool {
     true
 }
 
-/// precedence climbing: an expression whose binary operators bind at least
-/// as tightly as `min_bp`. Postfix operators are always applied. `None` if
-/// there is no operand
 fn expr_bp(p: &mut Parser, min_bp: u8) -> Option<MarkClosed> {
     let mut lhs = match p.current() {
         NOT_KW => prefix(p, NOT_BP),
@@ -906,7 +772,7 @@ fn expr_bp(p: &mut Parser, min_bp: u8) -> Option<MarkClosed> {
                 let missing = expr_bp(p, right).is_none();
                 if missing {
                     p.error_expected("an expression");
-                    // `&&`, `++`: an operator of another language
+
                     if p.error_count() > before
                         && p.current_range().start() == op_end
                         && let Some(help) = doubled_operator_help(op, p.current())
@@ -915,7 +781,7 @@ fn expr_bp(p: &mut Parser, min_bp: u8) -> Option<MarkClosed> {
                     }
                 }
                 lhs = p.close(m, BIN_EXPR);
-                // the rest of the line is reported once, by the statement
+
                 if missing {
                     break;
                 }
@@ -925,8 +791,6 @@ fn expr_bp(p: &mut Parser, min_bp: u8) -> Option<MarkClosed> {
     Some(lhs)
 }
 
-/// a help for two operators written together, that are one operator in
-/// other languages
 fn doubled_operator_help(first: SyntaxKind, second: SyntaxKind) -> Option<&'static str> {
     Some(match (first, second) {
         (AMP, AMP) => "write `and` instead of `&&`",
@@ -937,8 +801,6 @@ fn doubled_operator_help(first: SyntaxKind, second: SyntaxKind) -> Option<&'stat
     })
 }
 
-/// a prefix operator and its operand, which binds at least as tightly as
-/// `bp`
 fn prefix(p: &mut Parser, bp: u8) -> MarkClosed {
     let m = p.open();
     p.advance();
@@ -948,8 +810,6 @@ fn prefix(p: &mut Parser, bp: u8) -> MarkClosed {
     p.close(m, PREFIX_EXPR)
 }
 
-/// a literal, a name or a bracketed expression. `None` (consuming nothing)
-/// if the current token starts none of them
 fn atom(p: &mut Parser) -> Option<MarkClosed> {
     let m = p.open();
     let kind = match p.current() {
@@ -967,7 +827,7 @@ fn atom(p: &mut Parser) -> Option<MarkClosed> {
             expr(p);
             if !p.at(R_PAREN) {
                 expect_closing(p, R_PAREN, open);
-                // `(a, b)`: the rest up to the `)` gives no more errors
+
                 skip_to_close(p);
             }
             p.eat(R_PAREN);
@@ -980,7 +840,7 @@ fn atom(p: &mut Parser) -> Option<MarkClosed> {
         }
         _ => {
             p.error_expected("an expression");
-            // we close the node as an empty `ERROR`, so the events balance
+
             p.close(m, ERROR);
             return None;
         }
@@ -988,11 +848,9 @@ fn atom(p: &mut Parser) -> Option<MarkClosed> {
     Some(p.close(m, kind))
 }
 
-/// `(a, name=b)`. A name followed by `=` is a keyword argument, otherwise it
-/// starts the value
 fn arg_list(p: &mut Parser) {
     let m = p.open();
-    p.advance(); // `(`
+    p.advance();
     delimited(p, R_PAREN, |p| {
         let m = p.open();
         if p.at(IDENT) && p.nth(1) == EQ {
@@ -1005,10 +863,6 @@ fn arg_list(p: &mut Parser) {
     p.close(m, ARG_LIST);
 }
 
-// patterns
-// -------------------------
-
-/// a pattern, or alternatives separated by `|`
 fn pattern(p: &mut Parser) {
     let Some(first) = single_pattern(p) else {
         return;
@@ -1022,9 +876,6 @@ fn pattern(p: &mut Parser) {
     }
 }
 
-/// a pattern without `|`. `_` is lexed as a name, and is the wildcard
-/// unless a path goes on from it. A name followed by `.` or `(` is a path,
-/// otherwise a binding
 fn single_pattern(p: &mut Parser) -> Option<MarkClosed> {
     let m = p.open();
     let kind = match p.current() {
@@ -1064,11 +915,6 @@ fn single_pattern(p: &mut Parser) -> Option<MarkClosed> {
     Some(p.close(m, kind))
 }
 
-// helper functions
-// -------------------------
-
-/// running `f`, consuming one token as an error if `f` consumed nothing, so
-/// the calling loop terminates
 fn progress(p: &mut Parser, f: impl FnOnce(&mut Parser)) {
     let before = p.pos;
     f(p);
@@ -1077,17 +923,12 @@ fn progress(p: &mut Parser, f: impl FnOnce(&mut Parser)) {
     }
 }
 
-/// parsing `item,*` up to and including `close`, after the opening bracket.
-/// A trailing comma is allowed. A `NEWLINE` also ends the list, because
-/// there is none inside brackets, so it means the brackets don't match
 fn delimited(p: &mut Parser, close: SyntaxKind, mut item: impl FnMut(&mut Parser)) {
     let open = p.prev_range();
     while !p.at(close) && !p.at(NEWLINE) && !p.eof() {
         let before = p.pos;
         item(p);
         if p.pos == before {
-            // a line that starts with no element (`def` after `@xdp(`): the
-            // bracket was likely never closed, and the list ends here
             if p.newline_since(p.prev_range().end()) {
                 unclosed_label(p, close, open);
                 break;
@@ -1098,8 +939,7 @@ fn delimited(p: &mut Parser, close: SyntaxKind, mut item: impl FnMut(&mut Parser
         if p.at(close) || p.eat(COMMA) {
             continue;
         }
-        // something else after an element: we report it once and skip to
-        // the closing bracket, so the rest of the line gives no more errors
+
         if p.error_expected(&format!("`,` or {}", close.describe())) {
             unclosed_label(p, close, open);
         }
@@ -1110,16 +950,12 @@ fn delimited(p: &mut Parser, close: SyntaxKind, mut item: impl FnMut(&mut Parser
     expect_closing(p, close, open);
 }
 
-/// expecting the bracket that closes the one at `open`
 fn expect_closing(p: &mut Parser, close: SyntaxKind, open: TextRange) {
     if !p.eat(close) && p.error_expected(&close.describe()) {
         unclosed_label(p, close, open);
     }
 }
 
-/// pointing at the opening bracket of an error, when the error is on
-/// another line. Inside brackets the line breaks are ignored, so a missing
-/// `)` is often found lines later
 fn unclosed_label(p: &mut Parser, close: SyntaxKind, open: TextRange) {
     if p.newline_since(open.end()) {
         let bracket = if close == R_BRACK { "[" } else { "(" };
@@ -1127,10 +963,6 @@ fn unclosed_label(p: &mut Parser, close: SyntaxKind, open: TextRange) {
     }
 }
 
-/// skipping up to the closing bracket of a list (not included), past nested
-/// brackets, inside an `ERROR` node. Only if it is on the current line: an
-/// unclosed list would take the lines after it, and the rule after the list
-/// recovers better
 fn skip_to_close(p: &mut Parser) {
     let mut depth = 0usize;
     let mut n = 0;
@@ -1154,14 +986,11 @@ fn skip_to_close(p: &mut Parser) {
     p.close(m, ERROR);
 }
 
-/// the end of a logical line. Anything else is reported and the rest of the
-/// line goes in an `ERROR` node
 fn expect_newline(p: &mut Parser) {
     if p.eat(NEWLINE) {
         return;
     }
     match p.current() {
-        // a closing bracket here closes nothing of this line
         kind @ (R_PAREN | R_BRACK) => {
             let range = p.current_range();
             p.error_at(
@@ -1179,22 +1008,17 @@ fn expect_newline(p: &mut Parser) {
     p.close(m, ERROR);
 }
 
-/// the `:` at the end of the header of a compound statement or a
-/// definition. Without it we skip the rest of the line, so the indented
-/// block after it is still parsed as the body
 fn header_colon(p: &mut Parser) {
     if p.eat(COLON) {
         return;
     }
-    // `if x = 1:`
+
     if p.error_expected("`:`") && p.at(EQ) {
         p.help("write `==` to compare");
     }
     skip_to_newline(p);
 }
 
-/// skipping the rest of the logical line, without its `NEWLINE`, inside an
-/// `ERROR` node
 fn skip_to_newline(p: &mut Parser) {
     if matches!(p.current(), NEWLINE | INDENT | DEDENT | EOF) {
         return;
@@ -1206,8 +1030,6 @@ fn skip_to_newline(p: &mut Parser) {
     p.close(m, ERROR);
 }
 
-/// skipping to the end of the logical line and the indented block after it,
-/// if any. It stops before a `DEDENT`, which closes an enclosing block
 fn skip_line(p: &mut Parser) {
     while !p.eof() && !p.at(DEDENT) {
         if p.eat(NEWLINE) {
@@ -1224,7 +1046,6 @@ fn skip_line(p: &mut Parser) {
     }
 }
 
-/// skipping an indented block, from its `INDENT` to the matching `DEDENT`
 fn skip_block(p: &mut Parser) {
     let mut depth = 0usize;
     while !p.eof() {

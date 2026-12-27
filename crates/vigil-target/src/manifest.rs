@@ -1,12 +1,4 @@
-//! this module reads the project manifest, `vigil.toml`, with its tables
-//! `[package]`, `[target]` and `[dependencies]`. Without `[target]` we use
-//! [`Profile::default_profile`].
-//!
-//! We check it in two steps: `serde` checks the shape into the `Raw*`
-//! structs (unknown keys are errors, so typos are not ignored), then we
-//! check the values by hand. The strings are `Spanned` so diagnostics point
-//! at the bad entry. A dependency named `std` replaces the built-in
-//! standard library, and `kernel` is reserved for the kernel BTF types.
+//! Reads the project manifest, vigil.toml.
 
 use serde::Deserialize;
 use toml::Spanned;
@@ -16,55 +8,44 @@ use crate::arch::Arch;
 use crate::profile::{MIN_SUPPORTED, Profile};
 use crate::version::KernelVersion;
 
-/// the manifest file name, at the root of a project
 pub const MANIFEST_NAME: &str = "vigil.toml";
 
-/// a manifest that passed every check
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Manifest {
     pub name: String,
     pub version: Option<String>,
     pub profile: Profile,
-    /// the BTF of the target kernel, used instead of the running one
+
     pub btf: Option<String>,
-    /// the libraries of `[dependencies]`, sorted by name
+
     pub dependencies: Vec<Dependency>,
 }
 
-/// a library from `[dependencies]`
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dependency {
-    /// the name its modules are imported under, as in `netx.parse`
     pub name: String,
     pub source: Source,
-    /// the manifest entry, for diagnostics
+
     pub span: Span,
 }
 
-/// where a library is
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
-    /// a directory as written, relative to the manifest unless absolute
     Path(String),
-    /// a git repository and the commit to take
+
     Git { url: String, reference: GitRef },
 }
 
-/// the commit of a git repository a dependency takes
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GitRef {
-    /// the commit of the remote `HEAD`
     DefaultBranch,
     Branch(String),
     Tag(String),
-    /// a full commit hash, 40 hex digits
+
     Rev(String),
 }
 
 impl GitRef {
-    /// the reference as text (`branch=main`, `tag=v1`, `rev=...`, `HEAD`).
-    /// `vigil.lock` keeps it next to the resolved commit, so a changed
-    /// entry is resolved again.
     pub fn spec(&self) -> String {
         match self {
             GitRef::DefaultBranch => "HEAD".into(),
@@ -109,7 +90,7 @@ struct RawTarget {
     #[serde(default = "default_privileged")]
     privileged: bool,
     btf: Option<String>,
-    /// a name or alias that [`Arch::parse`] accepts, the host by default
+
     arch: Option<Spanned<String>>,
 }
 
@@ -117,11 +98,6 @@ fn default_privileged() -> bool {
     true
 }
 
-/// parsing a `vigil.toml`, reporting all the problems found
-///
-/// We return the manifest only if there is no error (a duplicate kernel is
-/// only a warning). Invalid TOML or a wrong shape is reported alone, because
-/// we cannot check anything else.
 pub fn parse_manifest(file: FileId, text: &str) -> (Option<Manifest>, Diagnostics) {
     let mut diags = Diagnostics::new();
     let raw: RawManifest = match toml::from_str(text) {
@@ -167,8 +143,6 @@ pub fn parse_manifest(file: FileId, text: &str) -> (Option<Manifest>, Diagnostic
     (manifest, diags)
 }
 
-/// a message of `toml` and `serde` in the terms of the file: tables, keys
-/// and arrays, not structs, fields and sequences
 fn toml_message(message: &str) -> String {
     if let Some(rest) = message.strip_prefix("invalid type: ")
         && let Some((found, expected)) = rest.split_once(", expected ")
@@ -199,8 +173,6 @@ fn toml_message(message: &str) -> String {
     message.to_string()
 }
 
-/// checking the package name: a lowercase ASCII letter followed by
-/// lowercase letters, digits, `_` and `-`
 fn check_name(file: FileId, name: &Spanned<String>, diags: &mut Diagnostics) -> Option<String> {
     let value = name.get_ref();
     let mut chars = value.chars();
@@ -221,8 +193,6 @@ fn check_name(file: FileId, name: &Spanned<String>, diags: &mut Diagnostics) -> 
     None
 }
 
-/// checking a `[dependencies]` entry: a name that can start a module path,
-/// and one source with at most one reference
 fn check_dependency(
     file: FileId,
     name: &Spanned<String>,
@@ -337,10 +307,6 @@ fn check_dependency(
     })
 }
 
-/// checking a `[target]` table
-///
-/// We check every kernel entry, so one bad entry does not hide the next,
-/// and any error gives `None`. An unknown architecture also gives `None`.
 fn check_target(file: FileId, target: RawTarget, diags: &mut Diagnostics) -> Option<Profile> {
     let list_span = Span::new(file, target.kernels.span());
     let entries = target.kernels.into_inner();
@@ -427,7 +393,6 @@ mod tests {
 
     use super::*;
 
-    /// parsing a text, with the diagnostics rendered without colour
     fn parse(text: &str) -> (Option<Manifest>, String) {
         let mut sources = SourceMap::new();
         let file = sources.add(MANIFEST_NAME, text);
@@ -579,7 +544,6 @@ pathref = { path = "p", tag = "v1" }
         insta::assert_snapshot!(out);
     }
 
-    /// the messages of `serde` speak of tables, keys and arrays
     #[test]
     fn reports_bad_shapes_in_toml_terms() {
         for (text, expected) in [

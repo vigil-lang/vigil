@@ -1,7 +1,4 @@
-//! this module finds a project and loads its manifest and sources.
-//! [`load`] turns a directory or a `.vg` file into a [`Project`], and every
-//! problem becomes a diagnostic. The libraries are loaded by
-//! [`crate::deps`].
+//! Finds a project and loads its manifest and sources.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,40 +8,25 @@ use vigil_target::{MANIFEST_NAME, Manifest, Profile, parse_manifest};
 
 use crate::deps::{self, Libraries};
 
-/// the extension of source files
 pub const SOURCE_EXTENSION: &str = "vg";
-/// the sources directory, under the project root
+
 pub const SOURCE_DIR: &str = "src";
 
-/// a loaded project: what the manifest says, and the source files
 #[derive(Debug)]
 pub struct Project {
-    /// the manifest name, or the stem of a lone file
     pub name: String,
-    /// the kernel profile we check and compile for
+
     pub profile: Profile,
-    /// the directory with `vigil.toml`, `None` for a lone file
+
     pub root: Option<PathBuf>,
-    /// the BTF of the manifest, joined to the root
+
     pub btf: Option<PathBuf>,
-    /// the source files with their module paths, sorted by path so that two
-    /// runs give the same file ids
+
     pub files: Vec<(FileId, Vec<String>)>,
-    /// the libraries of `[dependencies]`, none for a lone file
+
     pub libraries: Libraries,
 }
 
-/// loading the project of `path`, adding its files to `sources`. `None`
-/// after an error, which is in `diags`
-///
-/// - a directory must have a `vigil.toml`. Its sources are the `.vg` files
-///   under `src/`, and `src/net/parse.vg` is the module `net.parse`
-/// - a `.vg` file means the project of the nearest ancestor with a
-///   `vigil.toml`, so its imports resolve. Without one, it is a lone module
-///   with the default profile and the built-in standard library
-///
-/// With `update`, git libraries are resolved again instead of read from
-/// `vigil.lock`.
 pub fn load(
     path: &Path,
     update: bool,
@@ -120,9 +102,6 @@ fn project(
     }
 }
 
-/// the files that [`load`] would read (manifest and sources), sorted, but
-/// without reading them or reporting errors. A lone `.vg` file is the only
-/// file. `vigil fmt` uses it.
 pub fn watched_files(path: &Path) -> Vec<PathBuf> {
     let root = if path.is_dir() {
         Some(path.to_path_buf())
@@ -138,13 +117,6 @@ pub fn watched_files(path: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// the nearest directory, from `dir` upwards, with a `vigil.toml`. An empty
-/// `dir` (the parent of a bare file name) means the current directory.
-///
-/// We walk the ancestors of the canonical `dir`, because the ancestors of a
-/// relative path stop at the current directory and end in an empty path.
-/// For a relative `dir` the root is given relative to the current
-/// directory (`.`, `..`, `src/..` is `.`), so the diagnostics stay short.
 fn find_root(dir: &Path) -> Option<PathBuf> {
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
@@ -206,8 +178,6 @@ pub(crate) fn load_file(
     }
 }
 
-/// loading the `.vg` files under `dir`, with their module paths (the path
-/// from `dir` without the extension). No sources is only a warning.
 fn load_sources(
     dir: &Path,
     sources: &mut SourceMap,

@@ -1,11 +1,8 @@
-//! this module converts between the byte offsets of the compiler and the
-//! positions of the protocol: a line and a column counted in the units of
-//! the negotiated encoding (UTF-16 by default, as the protocol requires;
-//! UTF-8 or UTF-32 when the client offers them).
+//! Conversion between byte offsets and protocol positions, in UTF-8, UTF-16 or
+//! UTF-32.
 
 use lsp_types::{Position, PositionEncodingKind, Range};
 
-/// how columns are counted
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Encoding {
     Utf8,
@@ -14,8 +11,6 @@ pub enum Encoding {
 }
 
 impl Encoding {
-    /// the encoding to use, from the ones the client offers: UTF-8 if
-    /// offered (no conversion), else UTF-16, which every client supports
     pub fn negotiate(offered: Option<&[PositionEncodingKind]>) -> Encoding {
         let offered = offered.unwrap_or_default();
         if offered.contains(&PositionEncodingKind::UTF8) {
@@ -44,10 +39,9 @@ impl Encoding {
     }
 }
 
-/// the starts of the lines of a text, to convert offsets and positions
 pub struct LineIndex<'a> {
     text: &'a str,
-    /// the byte offset where each line starts; the first is 0
+
     starts: Vec<usize>,
     encoding: Encoding,
 }
@@ -63,8 +57,6 @@ impl<'a> LineIndex<'a> {
         }
     }
 
-    /// the position of a byte offset. An offset past the end is the end, and
-    /// one inside a character is the start of that character
     pub fn position(&self, offset: usize) -> Position {
         let mut offset = offset.min(self.text.len());
         while !self.text.is_char_boundary(offset) {
@@ -79,9 +71,6 @@ impl<'a> LineIndex<'a> {
         Position::new(line as u32, column as u32)
     }
 
-    /// the byte offset of a position. A line past the end is the end of the
-    /// text, and a column past the end of its line is the end of the line
-    /// (before its `\r\n` or `\n`)
     pub fn offset(&self, position: Position) -> usize {
         let line = position.line as usize;
         if line >= self.starts.len() {
@@ -126,8 +115,6 @@ mod tests {
 
     #[test]
     fn columns_by_encoding() {
-        // `é` is 2 bytes and 1 UTF-16 unit; `🦀` is 4 bytes, 2 UTF-16
-        // units and 1 character
         let text = "x = \"é🦀\" # ok\n";
         let after_crab = text.find("\" #").unwrap();
         let utf16 = LineIndex::new(text, Encoding::Utf16);
@@ -145,12 +132,12 @@ mod tests {
     fn clamps_out_of_range() {
         let text = "ab\r\ncd";
         let index = LineIndex::new(text, Encoding::Utf16);
-        // a column past the end of the line stops before `\r\n`
+
         assert_eq!(index.offset(Position::new(0, 99)), 2);
         assert_eq!(index.offset(Position::new(1, 1)), 5);
         assert_eq!(index.offset(Position::new(7, 0)), text.len());
         assert_eq!(index.position(999), Position::new(1, 2));
-        // inside a character: the start of the character
+
         let text = "é";
         let index = LineIndex::new(text, Encoding::Utf16);
         assert_eq!(index.position(1), Position::new(0, 0));

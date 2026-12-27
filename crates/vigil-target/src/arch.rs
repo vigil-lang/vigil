@@ -1,10 +1,7 @@
-//! this module defines the target architectures. The only part of the
-//! kernel ABI that changes between them is the layout of `struct pt_regs`,
-//! where kprobes and uprobes find the arguments and the return value.
+//! The target architectures.
 
 use std::fmt;
 
-/// an architecture we generate code for
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Arch {
     X86_64,
@@ -14,8 +11,6 @@ pub enum Arch {
 impl Arch {
     pub const ALL: [Arch; 2] = [Arch::X86_64, Arch::Aarch64];
 
-    /// the host architecture, the default target. Any host that is not
-    /// aarch64 counts as x86-64.
     pub const fn host() -> Arch {
         if cfg!(target_arch = "aarch64") {
             Arch::Aarch64
@@ -24,7 +19,6 @@ impl Arch {
         }
     }
 
-    /// the canonical name, used by [`Arch::parse`] and diagnostics
     pub const fn name(self) -> &'static str {
         match self {
             Arch::X86_64 => "x86_64",
@@ -32,8 +26,6 @@ impl Arch {
         }
     }
 
-    /// parsing the canonical name or a common alias (`x86-64`, `amd64`,
-    /// `arm64`)
     pub fn parse(name: &str) -> Option<Arch> {
         match name {
             "x86_64" | "x86-64" | "amd64" => Some(Arch::X86_64),
@@ -42,9 +34,6 @@ impl Arch {
         }
     }
 
-    /// offsets in `struct pt_regs` of the argument registers, in order:
-    /// `rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9` on x86-64, `x0` to `x7` on
-    /// arm64. The length is the number of arguments a probe can read.
     pub const fn arg_offsets(self) -> &'static [u32] {
         match self {
             Arch::X86_64 => &[112, 104, 96, 88, 72, 64],
@@ -52,8 +41,6 @@ impl Arch {
         }
     }
 
-    /// offset in `struct pt_regs` of the return value: `rax` on x86-64,
-    /// `x0` on arm64
     pub const fn ret_offset(self) -> u32 {
         match self {
             Arch::X86_64 => 80,

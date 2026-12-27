@@ -1,13 +1,10 @@
-//! what the code generator keeps of comptime code: no comptime function is
-//! compiled, a `comptime:` block leaves constants, and only the tables the
-//! programs read go in `.rodata`
+//! Tests of what the code generator keeps of comptime code.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use vigil_codegen_llvm::clang::Clang;
 
-/// a fresh `.vg` file with this source
 fn file(name: &str, source: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("vigil-comptime-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -17,9 +14,6 @@ fn file(name: &str, source: &str) -> PathBuf {
     path
 }
 
-/// running `vigil build` on a file, to an output next to it with this
-/// extension; it gives the output, `None` when there is no clang for an
-/// object
 fn build(path: &Path, emit: &str, extension: &str) -> Option<Vec<u8>> {
     if emit == "object" && Clang::discover().is_err() {
         println!("skipping the object of {}: no clang", path.display());
@@ -73,7 +67,6 @@ fn comptime_function_of_a_block_is_not_compiled() {
 
 #[test]
 fn rodata_has_only_the_tables_read() {
-    // std.sketch has tables of its own, which this program does not read
     let path = file(
         "tables",
         "from std.net import XdpContext, XdpAction\n\
@@ -111,7 +104,6 @@ fn rodata_has_only_the_tables_read() {
     assert!(!ir.contains(".rodata"), "`.rodata` in hello_kprobe:\n{ir}");
 }
 
-/// the IR of an example, written to a fresh directory
 fn ir_of_example(example: &Path) -> String {
     let source = std::fs::read_to_string(example).unwrap();
     ir(&file("example", &source))

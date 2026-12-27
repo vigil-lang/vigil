@@ -1,9 +1,4 @@
-//! this example prints the listing of a section of an eBPF object, as
-//! [`vigil_codegen_llvm::disasm::listing`] writes it:
-//!
-//! ```text
-//! cargo run -p vigil-codegen-llvm --example disasm -- file.o section
-//! ```
+//! Prints the listing of a section of an eBPF object.
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

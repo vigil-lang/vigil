@@ -1,10 +1,4 @@
-//! compiling a Core program from JSON and printing the code in hex, for the
-//! model or for XDP in Linux with `kernel`:
-//!
-//! `cargo run -p vigil-codegen-bpf --example compile_json FILE [kernel]`
-//!
-//! the output has the format of the compiler of the Lean formalization,
-//! to compare the two byte for byte
+//! Compiles a Core program given as JSON and prints its eBPF code in hex.
 
 fn main() {
     let path = std::env::args().nth(1).expect("a JSON file");

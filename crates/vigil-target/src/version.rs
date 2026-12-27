@@ -1,13 +1,8 @@
-//! this module defines Linux kernel versions, as a manifest writes them
+//! Linux kernel versions, as a manifest writes them.
 
 use std::fmt;
 use std::str::FromStr;
 
-/// a kernel release, with major and minor number only
-///
-/// We drop the patch number because it never changes what we rely on in
-/// the verifier. The derived order is numeric, major first: `5.15` comes
-/// after `5.8`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KernelVersion {
     pub major: u32,
@@ -20,14 +15,12 @@ impl KernelVersion {
     }
 }
 
-/// the manifest form: `linux-6.1`
 impl fmt::Display for KernelVersion {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "linux-{}.{}", self.major, self.minor)
     }
 }
 
-/// the error for a string that is not a kernel version
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseVersionError;
 
@@ -42,14 +35,10 @@ impl std::error::Error for ParseVersionError {}
 impl FromStr for KernelVersion {
     type Err = ParseVersionError;
 
-    /// accepts `linux-X.Y`, `X.Y` and `X.Y.Z`, ignoring the patch number.
-    /// Each part must be ASCII digits only (no sign, no `v`) and fit in a
-    /// `u32`.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let digits = s.strip_prefix("linux-").unwrap_or(s);
         let parts: Vec<&str> = digits.split('.').collect();
-        // we check the digits by hand because `u32::from_str` accepts a
-        // leading `+`
+
         let numeric = |p: &&str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
         if !(2..=3).contains(&parts.len()) || !parts.iter().all(numeric) {
             return Err(ParseVersionError);

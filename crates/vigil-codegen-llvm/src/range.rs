@@ -1,19 +1,4 @@
-//! this module computes ranges of the integer values of a function, so the
-//! code generator can leave out bounds checks: an index whose range is
-//! inside the array needs no check (`FnGen::element_ptr`).
-//!
-//! It is an abstract interpretation over intervals, sound and simple rather
-//! than precise. It is flow-insensitive: the range of a local is the union
-//! of everything assigned to it. Only locals declared by an assignment or a
-//! `for` are followed; parameters, pattern bindings, comptime variables,
-//! calls, fields and map values get the range of their type. Operations
-//! wrap as the instructions do (`arith` in `function.rs`), and a result
-//! that wraps gets the whole type.
-//!
-//! We iterate down from the range of the type, not up from empty. Every
-//! step is then sound, so we can stop after [`ROUNDS`] rounds without a
-//! fixed point. Going up would need a widening, and stopping early there
-//! would be unsound.
+//! Ranges of integer values, so that the generator can leave out bounds checks.
 
 use std::collections::{HashMap, HashSet};
 
@@ -24,8 +9,6 @@ use vigil_sema::resolve::Builtin;
 use vigil_sema::ty::{IntTy, TyKind};
 use vigil_sema::{Analysis, walk};
 
-/// the values `lo..=hi`, never empty. The bounds are `i128` so that every
-/// value of every integer type fits, and also sums and differences of two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Range {
     pub lo: i128,
@@ -33,12 +16,10 @@ pub(crate) struct Range {
 }
 
 impl Range {
-    /// the range of `v` alone
     pub fn exact(v: i128) -> Range {
         Range { lo: v, hi: v }
     }
 
-    /// every value of `int`
     pub fn of(int: IntTy) -> Range {
         Range {
             lo: int.min(),
@@ -46,7 +27,6 @@ impl Range {
         }
     }
 
-    /// the smallest range holding both
     fn join(self, other: Range) -> Range {
         Range {
             lo: self.lo.min(other.lo),
@@ -54,8 +34,6 @@ impl Range {
         }
     }
 
-    /// the range itself if it is inside `int`, otherwise all of `int`,
-    /// because a value outside the type wraps
     fn within(self, int: IntTy) -> Range {
         if self.lo >= int.min() && self.hi <= int.max() {
             self
@@ -64,14 +42,11 @@ impl Range {
         }
     }
 
-    /// checking if every value is at least 0
     fn nonnegative(self) -> bool {
         self.lo >= 0
     }
 }
 
-/// `v` rounded up to a power of two minus one, the largest value with no
-/// bit above the highest bit of `v`. For non-negative `v`; 0 otherwise.
 fn mask_of(v: i128) -> i128 {
     if v <= 0 {
         0
@@ -80,17 +55,13 @@ fn mask_of(v: i128) -> i128 {
     }
 }
 
-/// the most rounds of the descending iteration
 const ROUNDS: usize = 16;
 
-/// the ranges of the locals of a function. A local that is not followed has
-/// none, and reads as the range of its type.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Ranges {
     locals: HashMap<LocalId, Range>,
 }
 
-/// the ranges of expressions of a function, given the ranges of its locals
 pub(crate) struct Eval<'a> {
     pub an: &'a Analysis,
     pub body: &'a Body,
@@ -99,12 +70,10 @@ pub(crate) struct Eval<'a> {
 }
 
 impl Ranges {
-    /// the ranges of the locals of a function body (see the module header)
     pub fn of_function(an: &Analysis, f: FnId, body: &Body, res: &InferenceResult) -> Ranges {
         let mut stmts = Vec::new();
         walk::stmts(body, &body.root, &mut stmts);
-        // the locals followed: integers declared by an assignment or a
-        // `for`, and not assigned in a comptime block, which we do not see
+
         let mut followed: HashSet<LocalId> = HashSet::new();
         for &stmt in &stmts {
             for local in [res.decl_locals.get(stmt), res.for_locals.get(stmt)]
@@ -123,9 +92,7 @@ impl Ranges {
                 }
             }
         }
-        // a local without a range yet reads as its type, the top where we
-        // start. Each round recomputes every range from the previous round,
-        // and we stop early when a round changes nothing.
+
         let mut ranges = Ranges::default();
         for _ in 0..ROUNDS {
             let mut next: HashMap<LocalId, Range> = HashMap::new();
@@ -160,7 +127,7 @@ impl Ranges {
                             }
                             let range = match value {
                                 Some(value) => eval.expr(*value),
-                                // declared without a value: zero
+
                                 None => Some(Range::exact(0)),
                             };
                             add(local, range.unwrap_or(eval.local_type(local)));
@@ -200,7 +167,6 @@ impl Ranges {
 }
 
 impl Eval<'_> {
-    /// the integer type of an expression, `None` for other types
     fn int_of(&self, e: ExprId) -> Option<IntTy> {
         let ty = *self.res.expr_types.get(e)?;
         match self.an.types.kind(ty) {
@@ -209,7 +175,6 @@ impl Eval<'_> {
         }
     }
 
-    /// the integer type of a local, `None` for other types
     fn int_of_local(&self, local: LocalId) -> Option<IntTy> {
         match self.an.types.kind(self.res.locals[local].ty) {
             TyKind::Int(int) => Some(*int),
@@ -217,12 +182,10 @@ impl Eval<'_> {
         }
     }
 
-    /// the range of the type of a local; just 0 if it is not an integer
     fn local_type(&self, local: LocalId) -> Range {
         self.int_of_local(local).map_or(Range::exact(0), Range::of)
     }
 
-    /// the range of a local: what the iteration found, or its type
     fn local(&self, local: LocalId) -> Range {
         self.ranges
             .locals
@@ -231,10 +194,6 @@ impl Eval<'_> {
             .unwrap_or_else(|| self.local_type(local))
     }
 
-    /// the range of the variable of a `for`. Over `range(a, b)` it is at
-    /// least `a` and less than `b`; over `range(b)`, at least 0 and less
-    /// than `b`. Over an array, or a range that may be empty, it is the
-    /// range of its type (the element type for an array).
     fn loop_variable(&self, iter: ExprId, local: LocalId) -> Range {
         let whole = self.local_type(local);
         if let Expr::Call { callee, args } = &self.body.exprs[iter]
@@ -257,7 +216,6 @@ impl Eval<'_> {
         whole
     }
 
-    /// the range of an integer expression, or `None` if it is not one
     pub fn expr(&self, e: ExprId) -> Option<Range> {
         let int = self.int_of(e)?;
         let whole = Range::of(int);
@@ -281,8 +239,6 @@ impl Eval<'_> {
                 }
             }
             Expr::Call { callee, args } => match self.res.res.get(*callee).copied() {
-                // a conversion keeps the value when it fits, and wraps
-                // otherwise
                 Some(Res::Builtin(Builtin::Int(_))) => args
                     .first()
                     .and_then(|a| self.expr(a.value))
@@ -323,7 +279,7 @@ impl Eval<'_> {
                         _ => whole,
                     }
                 }
-                // `clamp(x, lo, hi)` is `min(max(x, lo), hi)`
+
                 Some(Res::Builtin(Builtin::Clamp)) => {
                     let get = |i: usize| args.get(i).and_then(|a| self.expr(a.value));
                     match (get(0), get(1), get(2)) {
@@ -347,8 +303,6 @@ impl Eval<'_> {
         Some(range)
     }
 
-    /// the range of `a op b` in `int`, as the instructions compute it;
-    /// `None` for an operation we do not follow
     pub fn binary(&self, op: BinaryOp, a: Range, b: Range, int: IntTy) -> Option<Range> {
         let whole = Range::of(int);
         let range = match op {
@@ -378,8 +332,7 @@ impl Eval<'_> {
                     _ => whole,
                 }
             }
-            // with a non-negative operand, the result is between 0 and that
-            // operand
+
             BinaryOp::BitAnd => match (a.nonnegative(), b.nonnegative()) {
                 (true, true) => Range {
                     lo: 0,
@@ -401,8 +354,7 @@ impl Eval<'_> {
                 }
                 .within(int)
             }
-            // the shift amount is taken modulo the width. With an unknown
-            // amount, the result is between 0 and `a`.
+
             BinaryOp::Shr if a.nonnegative() => {
                 let width = i128::from(int.bits());
                 if b.lo == b.hi {
@@ -423,9 +375,7 @@ impl Eval<'_> {
                 }
                 .within(int)
             }
-            // only unsigned division and remainder. eBPF gives `x // 0 == 0`
-            // and `x % 0 == x`, so a divisor that may be 0 bounds the result
-            // by `x`.
+
             BinaryOp::FloorDiv if !int.signed() => {
                 if b.lo >= 1 {
                     Range {

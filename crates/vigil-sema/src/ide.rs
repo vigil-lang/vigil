@@ -1,8 +1,5 @@
-//! this module implements the editor queries over an [`Analysis`] ([`hover`],
-//! [`definition`], [`references`], [`names_at`], [`members_at`], [`symbols`],
-//! [`tokens`], ...). They take a file and a byte offset and return plain data.
-//! They see only checked bodies, so generic templates and unused instance
-//! methods are invisible, and a definition is always the template's.
+//! The queries of an editor over an analysis: hover, definition, references,
+//! completion, symbols and tokens.
 
 use vigil_diagnostics::{FileId, Span};
 
@@ -12,7 +9,6 @@ use crate::infer::Res;
 use crate::resolve::{Def, NsId};
 use crate::ty::TyKind;
 
-/// an expression of a function body, with its span
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct At {
     pub function: FnId,
@@ -20,14 +16,10 @@ pub struct At {
     pub span: Span,
 }
 
-/// does a span of `file` contain `offset`? The end is included, because a
-/// cursor right after a name is still on it.
 fn contains(span: Span, file: FileId, offset: usize) -> bool {
     span.file == file && span.range().start <= offset && offset <= span.range().end
 }
 
-/// the innermost (shortest) expression at `offset` of `file`, in a checked
-/// function body
 pub fn expr_at(analysis: &Analysis, file: FileId, offset: usize) -> Option<At> {
     let mut best: Option<At> = None;
     for (function, data) in analysis.package.fns.iter() {
@@ -49,13 +41,10 @@ pub fn expr_at(analysis: &Analysis, file: FileId, offset: usize) -> Option<At> {
     best
 }
 
-/// a type as shown in an editor
 fn type_name(analysis: &Analysis, ty: crate::ty::TyId) -> String {
     analysis.types.display(&analysis.package, ty, &|_| None)
 }
 
-/// the signature of a function as written in Vigil, `def f(x: u32) -> bool`,
-/// or only the name when there is no signature (a template)
 fn signature(analysis: &Analysis, function: FnId) -> String {
     let data = &analysis.package.fns[function];
     match analysis.fn_sigs.get(function) {
@@ -76,9 +65,6 @@ fn signature(analysis: &Analysis, function: FnId) -> String {
     }
 }
 
-/// what to show on hover for the expression at `offset`, with its span: a
-/// function signature, the name and type of a variable, constant or field,
-/// or else just the type
 pub fn hover(analysis: &Analysis, file: FileId, offset: usize) -> Option<(Span, String)> {
     let at = expr_at(analysis, file, offset)?;
     let body = &analysis.bodies[at.function];
@@ -110,8 +96,6 @@ pub fn hover(analysis: &Analysis, file: FileId, offset: usize) -> Option<(Span, 
     Some((at.span, text))
 }
 
-/// a map as declared, with what the checker found: `map counts:
-/// Hash[u32, u64](max_entries=1024)`, `event opens: RingBuf[Event](size=4096)`
 fn map_signature(analysis: &Analysis, map: crate::hir::MapId) -> String {
     let data = &analysis.package.maps[map];
     let Some(info) = analysis.maps.get(map) else {
@@ -138,15 +122,12 @@ fn map_signature(analysis: &Analysis, map: crate::hir::MapId) -> String {
     }
 }
 
-/// go to definition: the span of the name in the definition of what the
-/// expression at `offset` names
 pub fn definition(analysis: &Analysis, file: FileId, offset: usize) -> Option<Span> {
     if let Some(at) = expr_at(analysis, file, offset) {
         if let Some(span) = definition_of(analysis, at.function, at.expr) {
             return Some(span);
         }
-        // a name that is not a value, as the enum of `XdpAction.DROP` or the
-        // struct of `Point.origin()`: the item of that name in the module
+
         let data = &analysis.package.fns[at.function];
         if let Expr::Name(name) = &data.body.exprs[at.expr]
             && let Some(Def::Item(item)) = analysis.scopes.lookup(data.module, name)
@@ -157,8 +138,6 @@ pub fn definition(analysis: &Analysis, file: FileId, offset: usize) -> Option<Sp
     written_definition(analysis, file, offset)
 }
 
-/// the name of the definition of an item, or of its template for an
-/// instance of a generic item
 fn template_name(analysis: &Analysis, item: Item) -> Span {
     let package = &analysis.package;
     let generic = match item {
@@ -170,7 +149,6 @@ fn template_name(analysis: &Analysis, item: Item) -> Span {
     crate::resolve::item_name(package, generic.unwrap_or(item)).span
 }
 
-/// the namespace of a module path from the root (`std.net`), if it exists
 fn namespace_of(analysis: &Analysis, segments: &[Ident]) -> Option<NsId> {
     let mut ns = analysis.scopes.root;
     for segment in segments {
@@ -179,8 +157,6 @@ fn namespace_of(analysis: &Analysis, segments: &[Ident]) -> Option<NsId> {
     Some(ns)
 }
 
-/// where a definition or namespace starts: the name of an item, or the
-/// start of the file of a module
 fn def_span(analysis: &Analysis, def: Def) -> Option<Span> {
     match def {
         Def::Item(item) => Some(template_name(analysis, item)),
@@ -192,12 +168,9 @@ fn def_span(analysis: &Analysis, def: Def) -> Option<Span> {
     }
 }
 
-/// go to definition from a name written outside expressions: a type in an
-/// annotation, a field, a variant, an alias or a map, and the names and
-/// module paths of imports
 fn written_definition(analysis: &Analysis, file: FileId, offset: usize) -> Option<Span> {
     let package = &analysis.package;
-    // the segments of a type path, resolved in its module
+
     fn in_type(
         analysis: &Analysis,
         module: crate::hir::ModuleId,
@@ -282,7 +255,6 @@ fn written_definition(analysis: &Analysis, file: FileId, offset: usize) -> Optio
         return Some(span);
     }
 
-    // imports: a module path goes to its file, a name to its definition
     for (_, module) in package.modules.iter().filter(|(_, m)| m.file == file) {
         for import in &module.imports {
             let (path, names): (&crate::hir::PathRef, &[(Ident, Option<Ident>)]) = match import {
@@ -311,8 +283,6 @@ fn written_definition(analysis: &Analysis, file: FileId, offset: usize) -> Optio
     None
 }
 
-/// where the thing named by an expression is defined. For an instance it
-/// is the template.
 fn definition_of(analysis: &Analysis, function: FnId, expr: ExprId) -> Option<Span> {
     let at = At {
         function,
@@ -326,8 +296,6 @@ fn definition_of(analysis: &Analysis, function: FnId, expr: ExprId) -> Option<Sp
         Res::Local(l) => body.locals[*l].span,
         Res::Const(c) => package.consts[*c].name.span,
         Res::Fn(f) | Res::Method(f) => {
-            // an instance has no source of its own, so we point to its
-            // generic function
             let f = match package.fns[*f].instance.as_ref().map(|i| i.generic) {
                 Some(Item::Fn(g)) => g,
                 _ => *f,
@@ -358,7 +326,6 @@ fn definition_of(analysis: &Analysis, function: FnId, expr: ExprId) -> Option<Sp
     })
 }
 
-/// what a completion name stands for
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
     Local,
@@ -371,13 +338,9 @@ pub enum Kind {
     Other,
 }
 
-/// the names visible at `offset` of `file`: the locals declared before it,
-/// then the items and imports of the module in alphabetical order
 pub fn names_at(analysis: &Analysis, file: FileId, offset: usize) -> Vec<(String, Kind)> {
     let mut names = Vec::new();
-    // the function around the offset is the last one whose name comes before
-    // it. This works because bodies have no recorded end and functions are
-    // never nested.
+
     let around = analysis
         .package
         .fns
@@ -423,17 +386,14 @@ pub fn names_at(analysis: &Analysis, file: FileId, offset: usize) -> Vec<(String
     names
 }
 
-/// what an editor offers after `.`: a field, method, variant, map or context
-/// method, or module item
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
     pub name: String,
     pub kind: MemberKind,
-    /// a type or signature, shown beside the name
+
     pub detail: String,
 }
 
-/// the kind of a [`Member`] or [`Symbol`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberKind {
     Field,
@@ -447,8 +407,6 @@ pub enum MemberKind {
     Module,
 }
 
-/// the expressions of `file` ending at `end`, longest first. This is what
-/// comes right before a `.` or a `(`.
 fn exprs_ending_at(analysis: &Analysis, file: FileId, end: usize) -> Vec<At> {
     let mut found = Vec::new();
     for (function, data) in analysis.package.fns.iter() {
@@ -469,13 +427,10 @@ fn exprs_ending_at(analysis: &Analysis, file: FileId, end: usize) -> Vec<At> {
     found
 }
 
-/// the signature of a method, with `self` shown without its type
 fn method_signature(analysis: &Analysis, f: FnId) -> String {
     signature(analysis, f).replacen("self: ", "", 1)
 }
 
-/// the methods of a struct or enum: with `self` (called on values) or
-/// without (called on the type)
 fn methods(analysis: &Analysis, methods: &[FnId], on_values: bool) -> Vec<Member> {
     methods
         .iter()
@@ -494,17 +449,12 @@ fn methods(analysis: &Analysis, methods: &[FnId], on_values: bool) -> Vec<Member
         .collect()
 }
 
-/// the members of the expression ending at the `.` at offset `dot`. A map,
-/// type or module has its own (map methods, variants, static methods, module
-/// items). A value has the fields and methods of its type, and a context
-/// has its builtins.
 pub fn members_at(analysis: &Analysis, file: FileId, dot: usize) -> Vec<Member> {
     let package = &analysis.package;
     for at in exprs_ending_at(analysis, file, dot) {
         let body = &analysis.bodies[at.function];
         let data = &package.fns[at.function];
-        // a name that is not a value (map, type or module), looked up in
-        // the module scope
+
         if let Expr::Name(name) = &data.body.exprs[at.expr]
             && !matches!(body.res.get(at.expr), Some(Res::Local(_) | Res::Const(_)))
             && let Some(def) = analysis.scopes.lookup(data.module, name)
@@ -568,7 +518,7 @@ pub fn members_at(analysis: &Analysis, file: FileId, dot: usize) -> Vec<Member> 
                     })
                     .collect();
                 members.extend(methods(analysis, &package.structs[s].methods, true));
-                // the builtins of program contexts
+
                 let builtins: &[(&str, &str)] = match analysis.struct_contexts.get(s) {
                     Some(c) if c.has_packet() => &[
                         ("parse", "parse[H](offset) -> ref[H]?"),
@@ -593,8 +543,6 @@ pub fn members_at(analysis: &Analysis, file: FileId, dot: usize) -> Vec<Member> 
     Vec::new()
 }
 
-/// the items and submodules of a namespace module (`net.` after
-/// `import std.net`), sorted. Names starting with `_` are private and left out.
 fn module_items(analysis: &Analysis, ns: crate::resolve::NsId) -> Vec<Member> {
     let namespace = &analysis.scopes.namespaces[ns];
     let mut members: Vec<Member> = namespace
@@ -657,9 +605,6 @@ fn module_items(analysis: &Analysis, ns: crate::resolve::NsId) -> Vec<Member> {
     members
 }
 
-/// the signature of the call whose `(` is at `paren`, as text, with the
-/// text of each parameter. A method's `self` is left out, and a struct
-/// constructor takes its fields.
 pub fn call_signature(
     analysis: &Analysis,
     file: FileId,
@@ -709,18 +654,13 @@ pub fn call_signature(
     None
 }
 
-/// what a name refers to, for finding all its uses
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
-    /// a local variable of a function
     Local(FnId, crate::infer::LocalId),
-    /// an item, field or variant, by the span of its name. Two uses refer
-    /// to the same thing when their definitions have the same span.
+
     Defined(Span),
 }
 
-/// the span of the name in an expression: a whole name, or the field of an
-/// access
 fn name_span(analysis: &Analysis, function: FnId, expr: ExprId) -> Span {
     let data = &analysis.package.fns[function];
     match &data.body.exprs[expr] {
@@ -729,7 +669,6 @@ fn name_span(analysis: &Analysis, function: FnId, expr: ExprId) -> Span {
     }
 }
 
-/// what an expression of a checked body refers to, if anything
 fn target_of(analysis: &Analysis, function: FnId, expr: ExprId) -> Option<Target> {
     let body = &analysis.bodies[function];
     match body.res.get(expr)? {
@@ -738,8 +677,6 @@ fn target_of(analysis: &Analysis, function: FnId, expr: ExprId) -> Option<Target
     }
 }
 
-/// the target of the definition whose name is at `offset`: an item, field
-/// or variant of a template, or a local at its declaration
 fn defined_at(analysis: &Analysis, file: FileId, offset: usize) -> Option<Target> {
     let package = &analysis.package;
     let mut names: Vec<Span> = Vec::new();
@@ -759,7 +696,7 @@ fn defined_at(analysis: &Analysis, file: FileId, offset: usize) -> Option<Target
     if let Some(span) = names.into_iter().find(|&s| contains(s, file, offset)) {
         return Some(Target::Defined(span));
     }
-    // a local at its declaration
+
     for (function, body) in analysis.bodies.iter() {
         for (local, data) in body.locals.iter() {
             if contains(data.span, file, offset) {
@@ -770,9 +707,6 @@ fn defined_at(analysis: &Analysis, file: FileId, offset: usize) -> Option<Target
     None
 }
 
-/// the spans of the uses of what is named at `offset`, definition first,
-/// each once. Only expressions of checked bodies count, not type
-/// annotations or imports.
 pub fn references(analysis: &Analysis, file: FileId, offset: usize) -> Vec<Span> {
     let target = match expr_at(analysis, file, offset)
         .and_then(|at| target_of(analysis, at.function, at.expr))
@@ -805,9 +739,6 @@ pub fn references(analysis: &Analysis, file: FileId, offset: usize) -> Vec<Span>
     spans
 }
 
-/// the spans of the declaration and uses of the local named at `offset`,
-/// for renaming. Other names give `None` because their uses may hide in
-/// annotations or imports, which [`references`] does not see.
 pub fn local_references(analysis: &Analysis, file: FileId, offset: usize) -> Option<Vec<Span>> {
     let target = match expr_at(analysis, file, offset)
         .and_then(|at| target_of(analysis, at.function, at.expr))
@@ -818,21 +749,18 @@ pub fn local_references(analysis: &Analysis, file: FileId, offset: usize) -> Opt
     matches!(target, Target::Local(..)).then(|| references(analysis, file, offset))
 }
 
-/// a definition of a file, for the editor outline
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Symbol {
     pub name: String,
     pub kind: MemberKind,
-    /// a type or signature, and the kind for a program
+
     pub detail: String,
-    /// the span of the name
+
     pub span: Span,
-    /// the fields, variants and methods of a struct or enum
+
     pub children: Vec<Symbol>,
 }
 
-/// the definitions of `file` in order (functions, structs, enums, constants
-/// and maps, with their members), without instances
 pub fn symbols(analysis: &Analysis, file: FileId) -> Vec<Symbol> {
     let package = &analysis.package;
     let function = |f: FnId| {
@@ -942,8 +870,6 @@ pub fn symbols(analysis: &Analysis, file: FileId) -> Vec<Symbol> {
     symbols
 }
 
-/// the kinds of names an editor colors. The order breaks ties between
-/// tokens with the same span in [`tokens`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TokenKind {
     Namespace,
@@ -957,13 +883,11 @@ pub enum TokenKind {
     Function,
     Method,
     Decorator,
-    /// a map or event, a variable of the object file
+
     Map,
     Constant,
 }
 
-/// the names of `file` with their kinds, sorted and without overlaps:
-/// definitions, written types, decorators and names in checked bodies
 pub fn tokens(analysis: &Analysis, file: FileId) -> Vec<(Span, TokenKind)> {
     let package = &analysis.package;
     let mut tokens: Vec<(Span, TokenKind)> = Vec::new();
@@ -1046,8 +970,7 @@ pub fn tokens(analysis: &Analysis, file: FileId) -> Vec<(Span, TokenKind)> {
                 Res::Builtin(_) | Res::KPtrCast => TokenKind::Type,
                 Res::Operator(_) | Res::Repeat(_) => continue,
             };
-            // we color only names and fields, because the span of a call,
-            // operator or index is not a name
+
             match &data.body.exprs[expr] {
                 Expr::Name(_) | Expr::Field { .. } => {
                     tokens.push((name_span(analysis, function, expr), kind))
@@ -1100,9 +1023,7 @@ pub fn tokens(analysis: &Analysis, file: FileId) -> Vec<(Span, TokenKind)> {
     );
     tokens.retain(|(span, _)| span.file == file && !span.range().is_empty());
     tokens.sort_by_key(|(span, kind)| (span.range().start, span.range().end, *kind));
-    // removing overlaps: a token starting inside the previous one is
-    // dropped. At the same start the shortest wins, then the first
-    // `TokenKind`.
+
     let mut out: Vec<(Span, TokenKind)> = Vec::new();
     for (span, kind) in tokens {
         if out
@@ -1116,12 +1037,6 @@ pub fn tokens(analysis: &Analysis, file: FileId) -> Vec<(Span, TokenKind)> {
     out
 }
 
-/// the inferred types of the locals of `file`, for an editor to show after
-/// their names: every local of a checked body but the parameters, whose
-/// types are written, with its declaration span. Locals of an erroneous or
-/// unresolved type, and `_`, are left out. Instances of generic functions
-/// are skipped: their template is not checked, and each instance would
-/// repeat the same spans.
 pub fn type_hints(analysis: &Analysis, file: FileId) -> Vec<(Span, String)> {
     let mut hints = Vec::new();
     for (function, data) in analysis.package.fns.iter() {

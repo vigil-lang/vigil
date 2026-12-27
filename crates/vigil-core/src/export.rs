@@ -1,14 +1,5 @@
-//! this module exports a type-checked Vigil program to Core, or reports the
-//! first construct outside the subset. The result always passes
-//! [`crate::types::check`], otherwise it is a bug of the exporter.
-//!
-//! The subset: XDP and TC programs without tail calls, over scalars and
-//! local integer arrays, with assignments (an array literal or an array
-//! copy becomes one store per element), `if`/`else`, `for i in range(N)`
-//! with a constant `N`, packet bytes `ctx.parse[Byte](offset)?.value`,
-//! `ctx.len()` and returns.
-//! A TC program is exported as XDP, with `OK`, `SHOT` and `REDIRECT` as
-//! `PASS`, `DROP` and `REDIRECT`. The backend maps them back.
+//! Exports a checked Vigil program to Core, or reports what is outside the
+//! subset.
 
 use std::collections::HashMap;
 
@@ -21,21 +12,15 @@ use vigil_sema::ty::{IntTy as SIntTy, TyId, TyKind};
 
 use crate::{Action, BinOp, Bits, Expr, IntTy, Program, Stmt, Ty, UnOp};
 
-/// why a program is not in Vigil Core
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsupported {
-    /// what is outside the subset, as a message for the user
     pub message: String,
-    /// where it is, byte offsets in the file
+
     pub span: vigil_diagnostics::Span,
 }
 
 type Result<T> = std::result::Result<T, Unsupported>;
 
-/// the Core of the program `f`, or the first reason it has none
-///
-/// the locals are the ones of `f` in inference order, without the context
-/// parameter and `result`
 pub fn export(analysis: &Analysis, f: FnId) -> Result<Program> {
     let data = &analysis.package.fns[f];
     let fail = |message: &str| Unsupported {
@@ -61,8 +46,7 @@ pub fn export(analysis: &Analysis, f: FnId) -> Result<Program> {
         slots: HashMap::new(),
         locals: Vec::new(),
     };
-    // the context is not a Core local, the packet is read with
-    // `Expr::Packet`. Neither is `result`, only the contracts see it
+
     for (id, local) in res.locals.iter().skip(data.params.len()) {
         if res.result_local == Some(id) {
             continue;
@@ -79,8 +63,7 @@ pub fn export(analysis: &Analysis, f: FnId) -> Result<Program> {
         locals: e.locals,
         body,
     };
-    // `run_safe` and the certified backend only cover well-typed programs,
-    // so an ill-typed export is an error, not a warning
+
     if !crate::types::check(&program) {
         return Err(fail(&format!(
             "its export to Vigil Core does not type-check, a bug in Vigil: please report it at {} \
@@ -91,8 +74,6 @@ pub fn export(analysis: &Analysis, f: FnId) -> Result<Program> {
     Ok(program)
 }
 
-/// the state of an export: the function and the Core local of each of its
-/// locals
 struct Exporter<'a> {
     an: &'a Analysis,
     body: &'a hir::Body,
@@ -102,7 +83,6 @@ struct Exporter<'a> {
     locals: Vec<Ty>,
 }
 
-/// the Core version of a Vigil integer type
 fn int_ty(int: SIntTy) -> IntTy {
     let bits = match int.bits() {
         8 => Bits::B8,
@@ -131,8 +111,6 @@ impl Exporter<'_> {
         })
     }
 
-    /// the Core type of a Vigil type, if any: integer, `bool` or integer
-    /// array
     fn ty(&self, ty: TyId) -> Option<Ty> {
         match self.an.types.kind(ty) {
             TyKind::Int(int) => Some(Ty::Int { t: int_ty(*int) }),
@@ -148,7 +126,6 @@ impl Exporter<'_> {
         }
     }
 
-    /// the integer type inferred for an expression
     fn int_of(&self, e: hir::ExprId) -> Result<IntTy> {
         match self.res.expr_types.get(e).map(|&t| self.an.types.kind(t)) {
             Some(TyKind::Int(int)) => Ok(int_ty(*int)),
@@ -156,7 +133,6 @@ impl Exporter<'_> {
         }
     }
 
-    /// the Core local an expression names, if any
     fn local(&self, e: hir::ExprId) -> Option<usize> {
         match self.res.res.get(e) {
             Some(Res::Local(local)) => self.slots.get(local).copied(),
@@ -169,8 +145,6 @@ impl Exporter<'_> {
         Ok(Stmt::seq(stmts?))
     }
 
-    /// the offset, if `e` is `ctx.parse[Byte](offset)?.value`. `Byte` must
-    /// be the one of `std.net`, not a header of the same name elsewhere
     fn packet_byte(&self, e: hir::ExprId) -> Option<hir::ExprId> {
         let HExpr::Field { base, .. } = &self.body.exprs[e] else {
             return None;
@@ -199,8 +173,6 @@ impl Exporter<'_> {
                 value: Some(value),
                 ..
             } => {
-                // `a = [x, y]` or `a = [x] * N`: Core has no array values, so
-                // we store the elements one by one
                 if let Some(elements) = self.array_literal(*value) {
                     let array = match self.res.decl_locals.get(s) {
                         Some(local) => Some(self.slots[local]),
@@ -225,8 +197,7 @@ impl Exporter<'_> {
                         .collect();
                     return Ok(Stmt::seq(stores?));
                 }
-                // `b = a` with `a` an array: Core has no array values either,
-                // so we copy the elements one by one
+
                 if let Some(source) = self.local(*value)
                     && let Ty::Array { len, .. } = self.locals[source]
                 {
@@ -285,8 +256,6 @@ impl Exporter<'_> {
                 }),
             }),
             HStmt::For { iter, body, .. } => {
-                // the errors point at the iterated expression, because the
-                // span of the whole loop runs on past its body
                 let HExpr::Call { callee, args } = &self.body.exprs[*iter] else {
                     return self.unsupported_expr(*iter, "a loop over an array");
                 };
@@ -316,8 +285,7 @@ impl Exporter<'_> {
                         action: Action::ALL[*i as usize],
                     })
                 }
-                // the `TcAction` variants follow the `TC_ACT_*` values: `OK` is
-                // 0, `SHOT` 2 and `REDIRECT` 7
+
                 Some(Res::Variant(e, i)) if self.an.package.enums[*e].name.text == "TcAction" => {
                     let action = match i {
                         0 => Action::Pass,
@@ -344,8 +312,6 @@ impl Exporter<'_> {
         }
     }
 
-    /// `target = e`, where the target is a local, an array element or a
-    /// packet byte
     fn assign(&self, s: StmtId, target: hir::ExprId, e: Expr) -> Result<Stmt> {
         if let Some(x) = self.local(target) {
             return Ok(Stmt::Assign { x, e });
@@ -368,7 +334,6 @@ impl Exporter<'_> {
         self.unsupported_stmt(s, "this assignment")
     }
 
-    /// the value of a literal, `5` or `-5`
     fn literal(&self, e: hir::ExprId) -> Option<i128> {
         match &self.body.exprs[e] {
             HExpr::Int(v) => i128::try_from(*v).ok(),
@@ -383,7 +348,6 @@ impl Exporter<'_> {
         }
     }
 
-    /// the elements of `[x, y, ...]`, or `N` copies of `x` for `[x] * N`
     fn array_literal(&self, e: hir::ExprId) -> Option<Vec<hir::ExprId>> {
         match &self.body.exprs[e] {
             HExpr::Array(items) => Some(items.clone()),
@@ -397,8 +361,6 @@ impl Exporter<'_> {
         }
     }
 
-    /// the value of a compile time expression: a constant, a literal or a
-    /// conversion of one like `u32(8)`
     fn constant(&self, e: hir::ExprId) -> Option<i128> {
         match self.res.res.get(e) {
             Some(Res::ConstValue(v)) => Some(*v),
@@ -421,7 +383,6 @@ impl Exporter<'_> {
         }
     }
 
-    /// the Core operator of a Vigil one. Vigil's `/` has none
     fn binop(&self, e: hir::ExprId, op: BinaryOp) -> Result<BinOp> {
         Ok(match op {
             BinaryOp::Add => BinOp::Add,
@@ -446,11 +407,6 @@ impl Exporter<'_> {
         })
     }
 
-    /// the second operand of `op` on `t`
-    ///
-    /// in Vigil a shift amount can have another integer type, in Core it
-    /// can't, so we convert it. The result is the same, because the amount
-    /// is taken modulo the width and a conversion keeps the low bits.
     fn second_operand(&self, op: BinOp, t: IntTy, e: hir::ExprId) -> Result<Expr> {
         let b = self.expr(e)?;
         if !matches!(op, BinOp::Shl | BinOp::Shr) || self.int_of(e)? == t {
@@ -462,7 +418,6 @@ impl Exporter<'_> {
         })
     }
 
-    /// the Core of an expression
     fn expr(&self, e: hir::ExprId) -> Result<Expr> {
         if let Some(offset) = self.packet_byte(e) {
             return Ok(Expr::Packet {
@@ -500,7 +455,7 @@ impl Exporter<'_> {
                     UnaryOp::BitNot => UnOp::Bitnot,
                     UnaryOp::Not => UnOp::Not,
                 };
-                // `-5` is a Core literal, not a negation
+
                 if *op == UnaryOp::Neg
                     && let HExpr::Int(v) = &self.body.exprs[*operand]
                 {
@@ -543,7 +498,6 @@ impl Exporter<'_> {
                 })
             }
             HExpr::Call { callee, args } => match self.res.res.get(*callee) {
-                // `u8(250)` is a literal, not a conversion
                 Some(Res::Builtin(Builtin::Int(int))) if self.literal(args[0].value).is_some() => {
                     Ok(Expr::Lit {
                         t: int_ty(*int),

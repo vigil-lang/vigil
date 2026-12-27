@@ -1,14 +1,10 @@
-//! this module implements flat walks over the HIR of a function body, for
-//! the passes that need every statement, local or subexpression of a block
-//! and not its tree
+//! Flat walks over the HIR of a function body.
 
 use std::collections::HashSet;
 
 use crate::hir::*;
 use crate::infer::{InferenceResult, LocalId, Res};
 
-/// the statements of a block and its nested blocks, pushed on `out` in
-/// source order, each statement before the ones nested in it
 pub fn stmts(body: &Body, block: &Block, out: &mut Vec<StmtId>) {
     for &stmt in block {
         out.push(stmt);
@@ -34,9 +30,6 @@ pub fn stmts(body: &Body, block: &Block, out: &mut Vec<StmtId>) {
     }
 }
 
-/// the locals a block reads, writes or declares, nested blocks included.
-/// The split into tail-called segments and the frame of a `bpf_loop` body
-/// are computed from this
 pub fn locals(body: &Body, res: &InferenceResult, block: &Block) -> HashSet<LocalId> {
     let mut walker = Locals {
         body,
@@ -51,8 +44,6 @@ pub fn locals(body: &Body, res: &InferenceResult, block: &Block) -> HashSet<Loca
     walker.found
 }
 
-/// the state of [`locals`]: the body, the inference result (which local a
-/// name refers to) and the locals found so far
 struct Locals<'a> {
     body: &'a Body,
     res: &'a InferenceResult,
@@ -60,8 +51,6 @@ struct Locals<'a> {
 }
 
 impl Locals<'_> {
-    /// collecting the locals of a statement. Nested blocks are skipped
-    /// because [`stmts`] already lists their statements
     fn stmt(&mut self, stmt: StmtId) {
         if let Some(&local) = self.res.decl_locals.get(stmt) {
             self.found.insert(local);
@@ -96,7 +85,6 @@ impl Locals<'_> {
         }
     }
 
-    /// collecting the locals bound by a pattern and its sub-patterns
     fn pat(&mut self, pat: PatId) {
         if let Some(&local) = self.res.pat_locals.get(pat) {
             self.found.insert(local);
@@ -116,7 +104,6 @@ impl Locals<'_> {
         }
     }
 
-    /// collecting the locals an expression and its subexpressions refer to
     fn expr(&mut self, e: ExprId) {
         if let Some(Res::Local(local)) = self.res.res.get(e) {
             self.found.insert(*local);
@@ -158,8 +145,6 @@ impl Locals<'_> {
     }
 }
 
-/// an expression and the expressions inside it, each before its children.
-/// The code generator counts these to estimate the size of a block
 pub fn subexprs(body: &Body, root: ExprId) -> Vec<ExprId> {
     let mut out = Vec::new();
     let mut todo = vec![root];

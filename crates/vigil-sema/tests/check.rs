@@ -1,18 +1,11 @@
-//! the type-checking cases of `tests/cases/`, and tests that the analysis
-//! never panics.
-//!
-//! A line `# module: a.b` starts a new module in a case, the first one is
-//! `main` by default. A case named `ok_*` must give no diagnostics, any other
-//! is compared with a snapshot. A case with `kernel` in its name is skipped
-//! when there is no BTF. A first line `# target: 5.3` sets the oldest target
-//! kernel, Linux 6.1 by default.
+//! The type-checking cases of tests/cases/, and tests that the analysis never
+//! panics.
 
 use std::path::Path;
 
 use vigil_diagnostics::{Diagnostics, Renderer, SourceMap};
 use vigil_sema::ModuleInput;
 
-/// the modules of a case, by name, with their text
 fn split_modules(text: &str) -> Vec<(String, String)> {
     let mut modules = vec![("main".to_string(), String::new())];
     for line in text.split_inclusive('\n') {
@@ -30,8 +23,6 @@ fn split_modules(text: &str) -> Vec<(String, String)> {
     modules
 }
 
-/// the kernel's types, read once for all the tests (`None` when the machine
-/// has no BTF)
 fn btf() -> Option<std::sync::Arc<vigil_btf::Btf>> {
     static BTF: std::sync::OnceLock<Option<std::sync::Arc<vigil_btf::Btf>>> =
         std::sync::OnceLock::new();
@@ -43,8 +34,6 @@ fn btf() -> Option<std::sync::Arc<vigil_btf::Btf>> {
     .clone()
 }
 
-/// the rendered diagnostics of a case, first the parser's, then the
-/// analysis'
 fn check(text: &str) -> String {
     let mut sources = SourceMap::new();
     let mut diags = Diagnostics::new();
@@ -91,7 +80,6 @@ fn check(text: &str) -> String {
     String::from_utf8(out).unwrap()
 }
 
-/// every case of `tests/cases/`, in the order of their names
 #[test]
 fn cases() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/cases");
@@ -119,8 +107,6 @@ fn cases() {
     }
 }
 
-/// the analysis must not panic on every line prefix of the cases and of
-/// `examples/`
 #[test]
 fn never_panics_on_prefixes() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -141,8 +127,6 @@ fn never_panics_on_prefixes() {
     }
 }
 
-/// a small xorshift generator, so the mutations are the same for the same
-/// seed. The state must not be zero.
 struct Rng(u64);
 
 impl Rng {
@@ -158,8 +142,6 @@ impl Rng {
     }
 }
 
-/// the tokens the mutations insert, the ones most likely to confuse the
-/// checker
 const PIECES: &[&str] = &[
     "def ",
     "struct ",
@@ -225,7 +207,6 @@ const PIECES: &[&str] = &[
     "_",
 ];
 
-/// making one to four random edits to `text`
 fn mutate(rng: &mut Rng, text: &str) -> String {
     let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
     for _ in 0..1 + rng.below(4) {
@@ -234,7 +215,6 @@ fn mutate(rng: &mut Rng, text: &str) -> String {
         }
         let i = rng.below(lines.len());
         match rng.below(8) {
-            // delete or duplicate a range of lines
             0 => {
                 let end = (i + 1 + rng.below(6)).min(lines.len());
                 lines.drain(i..end);
@@ -245,19 +225,19 @@ fn mutate(rng: &mut Rng, text: &str) -> String {
                 let at = rng.below(lines.len() + 1);
                 lines.splice(at..at, copy);
             }
-            // swap two lines
+
             2 => {
                 let j = rng.below(lines.len());
                 lines.swap(i, j);
             }
-            // indent or dedent a line
+
             3 => lines[i].insert_str(0, "    "),
             4 => {
                 let line = &lines[i];
                 let trimmed = line.strip_prefix("    ").unwrap_or(line.trim_start());
                 lines[i] = trimmed.to_string();
             }
-            // insert a piece, or delete some characters, inside a line
+
             5 | 6 => {
                 let line = &mut lines[i];
                 let mut at = rng.below(line.len() + 1);
@@ -274,19 +254,13 @@ fn mutate(rng: &mut Rng, text: &str) -> String {
                     line.replace_range(at..end, "");
                 }
             }
-            // cut the text short
+
             _ => lines.truncate(i),
         }
     }
     lines.concat()
 }
 
-/// random mutations of the examples, the cases and the standard library
-///
-/// Nothing may panic, and the formatter must keep the meaning and be
-/// idempotent. `VIGIL_MUTATIONS` sets the number of inputs (300 by default)
-/// and `VIGIL_SEED` the seed. A failure prints the seed and count to rerun
-/// it.
 #[test]
 fn never_panics_on_mutations() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));

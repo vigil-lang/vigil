@@ -1,13 +1,5 @@
-//! this is the `vigil` command: `check`, `build` (LLVM IR, an object
-//! through clang, or the certified backend), `core`, `simulate`, `update`,
-//! `fmt` and `parse`. Loading programs into the kernel is left to bpftool,
-//! libbpf or aya.
-//!
-//! The pipeline is in `vigil_driver`, here we only do the file system and
-//! the terminal: the project (`project`), its libraries (`deps`), the BTF,
-//! the output and the diagnostics. Every command but `fmt` collects its
-//! errors and `report` prints them at the end. `fmt` reports file by file,
-//! so one bad file does not stop the others.
+//! The vigil command: its arguments and the commands check, build, core,
+//! simulate, update, fmt, lsp and parse.
 
 mod diff;
 
@@ -23,19 +15,12 @@ use vigil_sema::Analysis;
 
 use vigil_project::{Project, analysis, build, project};
 
-// the text of `vigil --version`
 const VERSION: &str = concat!(
     "Vigil Programming Language Compiler - version ",
     env!("CARGO_PKG_VERSION")
 );
 
-// the command line. The `///` comments of the fields and variants here, in
-// `Command` and in `Emit` are the text of `vigil --help`. The comments on
-// the types are plain `//` because clap would use them as help too
 #[derive(Parser)]
-// clap prints its version flag as `vigil <version>`, so the flag is ours:
-// it prints `VERSION` alone. The subcommand is then optional for the
-// parser, and `main` reports it missing
 #[command(
     name = "vigil",
     about = "Compiler for the Vigil eBPF language",
@@ -43,17 +28,18 @@ const VERSION: &str = concat!(
     override_usage = "vigil [OPTIONS] <COMMAND>"
 )]
 struct Cli {
-    /// When to color diagnostics.
+    #[arg(help = "When to color diagnostics")]
     #[arg(long, value_enum, default_value_t = ColorChoice::Auto, global = true)]
     color: ColorChoice,
 
-    /// Optimization level of the generated code: 0 turns off the
-    /// optimizations of the Vigil generator (LLVM still runs with -O2).
+    #[arg(
+        help = "Optimization level of the generated code: 0 turns off the optimizations of the Vigil generator (LLVM still runs with -O2)"
+    )]
     #[arg(short = 'O', long = "opt-level", default_value_t = 1, global = true,
           value_parser = clap::value_parser!(u8).range(0..=1))]
     opt_level: u8,
 
-    /// Print version.
+    #[arg(help = "Print version")]
     #[arg(short = 'V', long, action = ArgAction::SetTrue)]
     version: bool,
 
@@ -61,109 +47,111 @@ struct Cli {
     command: Option<Command>,
 }
 
-// the subcommands
 #[derive(Subcommand)]
 enum Command {
-    /// Check a project or a single `.vg` file without generating code.
+    #[command(about = "Check a project or a single `.vg` file without generating code")]
     Check {
-        /// Project directory or `.vg` file.
+        #[arg(help = "Project directory or `.vg` file")]
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Show the resolved kernel profile.
+        #[arg(help = "Show the resolved kernel profile")]
         #[arg(short, long)]
         verbose: bool,
     },
-    /// Compile a project or a single `.vg` file to eBPF.
+    #[command(about = "Compile a project or a single `.vg` file to eBPF")]
     Build {
-        /// Project directory or `.vg` file.
+        #[arg(help = "Project directory or `.vg` file")]
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// Path of the generated file.
+        #[arg(help = "Path of the generated file")]
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// What to generate.
+        #[arg(help = "What to generate")]
         #[arg(long, value_enum, default_value_t = Emit::Object)]
         emit: Emit,
-        /// Compile the XDP and TC programs of Vigil Core with the certified
-        /// backend (`vigil-codegen-bpf`), without LLVM nor clang.
+        #[arg(
+            help = "Compile the XDP and TC programs of Vigil Core with the certified backend (`vigil-codegen-bpf`), without LLVM nor clang"
+        )]
         #[arg(long)]
         certified: bool,
     },
-    /// Print an XDP or TC program as Vigil Core.
+    #[command(about = "Print an XDP or TC program as Vigil Core")]
     Core {
-        /// Project directory or `.vg` file.
+        #[arg(help = "Project directory or `.vg` file")]
         #[arg(default_value = ".")]
         path: PathBuf,
-        /// The program, if there are several.
+        #[arg(help = "The program, if there are several")]
         #[arg(long)]
         program: Option<String>,
-        /// Print JSON instead of the readable form.
+        #[arg(help = "Print JSON instead of the readable form")]
         #[arg(long)]
         json: bool,
     },
-    /// Run a program of Vigil Core on a packet, in an eBPF interpreter (no
-    /// kernel, no root), with the code of the certified backend.
+    #[command(
+        about = "Run a program of Vigil Core on a packet, in an eBPF interpreter (no kernel, no root), with the code of the certified backend"
+    )]
     Simulate {
-        /// Project directory or `.vg` file.
+        #[arg(help = "Project directory or `.vg` file")]
         path: PathBuf,
-        /// The packet in hexadecimal (`aabbcc...`, spaces allowed).
+        #[arg(help = "The packet in hexadecimal (`aabbcc...`, spaces allowed)")]
         #[arg(long)]
         packet: String,
-        /// The program, if there are several.
+        #[arg(help = "The program, if there are several")]
         #[arg(long)]
         program: Option<String>,
     },
-    /// Resolve the git dependencies again, from their branches and tags,
-    /// fetch them, and write the commits to `vigil.lock`.
+    #[command(
+        about = "Resolve the git dependencies again, from their branches and tags, fetch them, and write the commits to `vigil.lock`"
+    )]
     Update {
-        /// Project directory or `.vg` file.
+        #[arg(help = "Project directory or `.vg` file")]
         #[arg(default_value = ".")]
         path: PathBuf,
     },
-    /// Format `.vg` files in place, keeping their comments.
+    #[command(about = "Format `.vg` files in place, keeping their comments")]
     Fmt {
-        /// Projects, directories or `.vg` files.
+        #[arg(help = "Projects, directories or `.vg` files")]
         #[arg(default_value = ".")]
         paths: Vec<PathBuf>,
-        /// Only report the files that are not formatted (and fail).
+        #[arg(help = "Only report the files that are not formatted (and fail)")]
         #[arg(long)]
         check: bool,
-        /// Show how the files would change, without changing them.
+        #[arg(help = "Show how the files would change, without changing them")]
         #[arg(long, conflicts_with = "check")]
         diff: bool,
     },
-    /// Run the language server, for editors: the Language Server Protocol
-    /// on stdin and stdout.
+    #[command(
+        about = "Run the language server, for editors: the Language Server Protocol on stdin and stdout"
+    )]
     Lsp {
-        /// Accepted for clients that pass it (VS Code does); stdio is the
-        /// only transport.
+        #[arg(
+            help = "Accepted for clients that pass it (VS Code does); stdio is the only transport"
+        )]
         #[arg(long, hide = true)]
         stdio: bool,
     },
-    /// Parse a `.vg` file and print it in canonical form (debugging aid).
+    #[command(about = "Parse a `.vg` file and print it in canonical form (debugging aid)")]
     Parse {
         file: PathBuf,
-        /// Print the concrete syntax tree instead.
+        #[arg(help = "Print the concrete syntax tree instead")]
         #[arg(long)]
         tree: bool,
-        /// With `--tree`, include whitespace and comments.
+        #[arg(help = "With `--tree`, include whitespace and comments")]
         #[arg(long, requires = "tree")]
         trivia: bool,
     },
 }
 
-// what `vigil build` writes
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Emit {
-    /// An eBPF ELF object (`.o`).
+    #[value(help = "An eBPF ELF object (`.o`)")]
     Object,
-    /// LLVM IR (`.ll`); does not need clang.
+    #[value(help = "LLVM IR (`.ll`); does not need clang")]
     Ir,
-    /// The eBPF instructions of each program (`.s`).
+    #[value(help = "The eBPF instructions of each program (`.s`)")]
     Asm,
 }
 
-// when diagnostics are colored
 #[derive(Clone, Copy, ValueEnum)]
 enum ColorChoice {
     Auto,
@@ -172,8 +160,6 @@ enum ColorChoice {
 }
 
 impl ColorChoice {
-    /// whether to color. `Auto` colors only a terminal, and honors
-    /// `NO_COLOR`
     fn enabled(self) -> bool {
         match self {
             ColorChoice::Always => true,
@@ -216,9 +202,6 @@ fn main() -> ExitCode {
             emit,
             certified,
         } => {
-            // clap cannot forbid one value of `--emit` with `--certified`
-            // (`conflicts_with` would forbid every `--emit`), so here we
-            // check it before the analysis, with a diagnostic
             if *certified && *emit == Emit::Ir {
                 diags.push(
                     Diagnostic::error("`--certified` cannot emit LLVM IR")
@@ -248,7 +231,6 @@ fn main() -> ExitCode {
             packet,
             program,
         } => {
-            // a bad packet is reported before the analysis, which is slower
             if let Some(packet) = parse_packet(packet, &mut diags)
                 && let Some((_, analysis)) = analyze(path, &mut sources, &mut diags)
             {
@@ -284,8 +266,6 @@ fn main() -> ExitCode {
     report(&sources, &diags, color)
 }
 
-/// loading, parsing and analyzing a project with its libraries. `None` if
-/// there is an error
 fn analyze(
     path: &Path,
     sources: &mut SourceMap,
@@ -304,22 +284,17 @@ fn analyze(
     Some((project, analysis))
 }
 
-/// a project compiled by either backend, ready to be written
 struct Compiled {
     project: Project,
     programs: Vec<ProgramDesc>,
-    /// empty for the certified backend, which does not use LLVM
+
     ir: String,
-    /// empty for `--emit ir`, which does not run clang
+
     object: Vec<u8>,
-    /// the code of each program, in the order of `programs`, empty for
-    /// `--emit ir`
+
     code: Vec<Vec<u8>>,
 }
 
-/// compiling a project through LLVM: to IR for `--emit ir` (the IR of
-/// the object when clang is found), otherwise to an object by clang,
-/// checking the profile limits
 fn compile(
     path: &Path,
     emit: Emit,
@@ -330,10 +305,6 @@ fn compile(
     let (project, analysis) = analyze(path, sources, diags)?;
     let options = vigil_driver::codegen_options(&project.profile, optimize);
     if emit == Emit::Ir {
-        // with clang we build the object and give its IR, so a program that
-        // needs more stack shows the second pass, with its locals in
-        // scratch. Without clang we give the first pass, because the stack
-        // is measured on the object
         if let Ok(clang) = Clang::discover() {
             let built = build::build_object(&analysis, sources, options, &clang, diags)?;
             return Some(Compiled {
@@ -379,8 +350,6 @@ fn compile(
     })
 }
 
-/// compiling a project with the certified backend, without LLVM. Only XDP
-/// and TC programs of Vigil Core are accepted.
 fn compile_certified(
     path: &Path,
     sources: &mut SourceMap,
@@ -392,7 +361,6 @@ fn compile_certified(
         match result {
             Ok(program) => programs.push(program),
             Err(diag) => {
-                // a map gives the same error for every program, once is enough
                 let diag = diag.with_help("build without `--certified` (LLVM)");
                 if !diags.iter().any(|d| *d == diag) {
                     diags.push(diag);
@@ -419,8 +387,6 @@ fn compile_certified(
     })
 }
 
-/// printing the success line of `vigil check`, and with `--verbose` the
-/// profile, its features and limits
 fn print_checked(project: &Project, verbose: bool) {
     let files = project.files.len();
     let plural = if files == 1 { "" } else { "s" };
@@ -448,7 +414,6 @@ fn print_checked(project: &Project, verbose: bool) {
     }
 }
 
-/// printing the libraries after `vigil update`
 fn print_libraries(project: &Project) {
     if project.libraries.resolved.is_empty() {
         println!("`{}` has no dependencies", project.name);
@@ -458,9 +423,6 @@ fn print_libraries(project: &Project) {
     }
 }
 
-/// writing the output to `output`, or by default to
-/// `target/vigil/<name>.<ext>` under the project root (the current
-/// directory for a lone file)
 fn write_output(
     compiled: &Compiled,
     path: &Path,
@@ -486,8 +448,7 @@ fn write_output(
     let listing;
     let contents: &[u8] = match emit {
         Emit::Object => &compiled.object,
-        // here the IR is never empty, because `build` rejects `--certified`
-        // with `--emit ir`
+
         Emit::Ir => compiled.ir.as_bytes(),
         Emit::Asm => {
             listing = compiled
@@ -522,7 +483,6 @@ fn write_output(
         .map(|(i, p)| {
             let name = format!("`{}` ({})", p.name, p.info.section());
             match compiled.code.get(i) {
-                // the stack shown is the one checked against the limit
                 Some(code) => {
                     let stats = vigil_codegen_llvm::disasm::stats(code);
                     let stack = vigil_codegen_llvm::stack_depth(
@@ -536,7 +496,7 @@ fn write_output(
             }
         })
         .collect();
-    // a project is named as `check` names it, a lone file by its path
+
     let built = match &compiled.project.root {
         Some(_) => compiled.project.name.clone(),
         None => path.display().to_string(),
@@ -548,8 +508,6 @@ fn write_output(
     );
 }
 
-/// choosing the item named `name`, or the only one when there is no name.
-/// It is an error if none or several match.
 fn choose<'a, T>(
     items: &'a [T],
     name: Option<&str>,
@@ -568,8 +526,7 @@ fn choose<'a, T>(
     };
     match (matching.as_slice(), name) {
         ([one], _) => Some(one),
-        // the same error as `build --certified` on a project without
-        // programs
+
         (_, _) if items.is_empty() => {
             diags.push(
                 Diagnostic::error("this project has no programs")
@@ -600,7 +557,6 @@ fn choose<'a, T>(
     }
 }
 
-/// printing a program as Vigil Core, readable or JSON
 fn print_core(analysis: &Analysis, name: Option<&str>, json: bool, diags: &mut Diagnostics) {
     let programs = vigil_driver::programs(analysis);
     let Some(program) = choose(&programs, name, |p| &p.name, diags) else {
@@ -614,8 +570,7 @@ fn print_core(analysis: &Analysis, name: Option<&str>, json: bool, diags: &mut D
     else {
         return;
     };
-    // the same errors as `vigil_driver::certify`, so `core`, `simulate` and
-    // `build --certified` agree on what is in Vigil Core
+
     if let Some((_, map)) = analysis.package.maps.iter().next() {
         diags.push(
             Diagnostic::error("Vigil Core has no maps")
@@ -637,11 +592,6 @@ fn print_core(analysis: &Analysis, name: Option<&str>, json: bool, diags: &mut D
     }
 }
 
-/// running a program on a packet in the interpreter of the driver
-///
-/// We run `model_code`, the code for the eBPF model of the formalization,
-/// because the interpreter builds the model context, not the kernel one.
-/// So only programs of the certified backend can be simulated.
 fn simulate(analysis: &Analysis, name: Option<&str>, mut packet: Vec<u8>, diags: &mut Diagnostics) {
     let programs = vigil_driver::programs(analysis);
     let Some(program) = choose(&programs, name, |p| &p.name, diags) else {
@@ -660,8 +610,7 @@ fn simulate(analysis: &Analysis, name: Option<&str>, mut packet: Vec<u8>, diags:
         }
         None => return,
     };
-    // the model code returns XDP verdicts, `verdict` gives the ones of
-    // the program kind, as the playground does
+
     match vigil_driver::interp::run(&certified.model_code, &mut packet) {
         Ok(outcome) => {
             let (value, verdict) = vigil_driver::interp::verdict(program.info.kind, outcome.value);
@@ -688,7 +637,6 @@ fn simulate(analysis: &Analysis, name: Option<&str>, mut packet: Vec<u8>, diags:
     }
 }
 
-/// parsing the `--packet` of `vigil simulate`
 fn parse_packet(text: &str, diags: &mut Diagnostics) -> Option<Vec<u8>> {
     match vigil_driver::interp::parse_hex(text) {
         Ok(packet) => Some(packet),
@@ -703,8 +651,6 @@ fn parse_packet(text: &str, diags: &mut Diagnostics) -> Option<Vec<u8>> {
     }
 }
 
-/// parsing a file, adding its syntax errors to `diags`. `None` only when
-/// the file cannot be read
 fn parse_file(
     path: &Path,
     sources: &mut SourceMap,
@@ -728,14 +674,6 @@ fn parse_file(
     Some(parse)
 }
 
-/// formatting the files under `paths` in place, or with `check` or `diff`
-/// only showing what would change
-///
-/// For a project we take its sources, for another directory every `.vg`
-/// file outside `target` directories. We fail on an unformatted file with
-/// `check` or `diff`, and on a file we cannot read, parse or write. If
-/// formatting changes the meaning of a file (a formatter bug), we leave it
-/// alone.
 fn format_files(paths: &[PathBuf], check: bool, diff: bool) -> ExitCode {
     let mut files = Vec::new();
     for path in paths {
@@ -818,7 +756,6 @@ fn format_files(paths: &[PathBuf], check: bool, diff: bool) -> ExitCode {
     status
 }
 
-/// printing the diagnostics to stderr, failing if there is an error
 fn report(sources: &SourceMap, diags: &Diagnostics, color: bool) -> ExitCode {
     let mut stderr = io::stderr().lock();
     let _ = Renderer::new(sources, color).render_all(diags, &mut stderr);

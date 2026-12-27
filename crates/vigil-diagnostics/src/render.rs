@@ -1,6 +1,4 @@
-//! this module prints diagnostics for the user. A diagnostic with a location
-//! is drawn by `ariadne` with source excerpts, one without (an I/O error, a
-//! missing file) gets only the header line, the help and the notes.
+//! Prints diagnostics for the user.
 
 use std::io::{self, Write};
 
@@ -9,8 +7,6 @@ use ariadne::{Color, Config, IndexType, Report, ReportKind};
 use crate::diagnostic::{Diagnostic, Diagnostics, Severity};
 use crate::source::SourceMap;
 
-/// printing diagnostics against the files of a [`SourceMap`], with colour
-/// or not
 pub struct Renderer<'a> {
     sources: &'a SourceMap,
     color: bool,
@@ -21,7 +17,6 @@ impl<'a> Renderer<'a> {
         Renderer { sources, color }
     }
 
-    /// writing one diagnostic
     pub fn render(&self, diagnostic: &Diagnostic, out: &mut dyn Write) -> io::Result<()> {
         match diagnostic.anchor() {
             Some(anchor) => self.render_with_source(diagnostic, anchor, out),
@@ -29,7 +24,6 @@ impl<'a> Renderer<'a> {
         }
     }
 
-    /// writing every diagnostic, in the order of the collection
     pub fn render_all(&self, diagnostics: &Diagnostics, out: &mut dyn Write) -> io::Result<()> {
         for diagnostic in diagnostics.iter() {
             self.render(diagnostic, out)?;
@@ -37,8 +31,6 @@ impl<'a> Renderer<'a> {
         Ok(())
     }
 
-    /// a report with source excerpts. We give ariadne byte offsets, as in
-    /// [`crate::Span`], not characters (its default)
     fn render_with_source(
         &self,
         diagnostic: &Diagnostic,
@@ -59,8 +51,7 @@ impl<'a> Renderer<'a> {
         if let Some(code) = diagnostic.code {
             report = report.with_code(code);
         }
-        // here we sort the labels by position, because ariadne starts a new
-        // excerpt when a label is on an earlier line than the previous one
+
         let mut labels: Vec<_> = diagnostic.labels.iter().collect();
         labels.sort_by_key(|l| (l.span.file, l.span.start));
         for label in labels {
@@ -83,7 +74,6 @@ impl<'a> Renderer<'a> {
             report = report.with_help(help);
         }
 
-        // ariadne only gets the files the labels point into, each once
         let mut files: Vec<_> = diagnostic.labels.iter().map(|l| l.span.file).collect();
         files.sort();
         files.dedup();
@@ -94,8 +84,6 @@ impl<'a> Renderer<'a> {
         report.finish().write(cache, out)
     }
 
-    /// a report without a location: a header line like ariadne's, written
-    /// by hand, then the help and the notes, in ariadne's order
     fn render_plain(&self, diagnostic: &Diagnostic, out: &mut dyn Write) -> io::Result<()> {
         let code = diagnostic
             .code
@@ -120,7 +108,6 @@ impl<'a> Renderer<'a> {
         Ok(())
     }
 
-    /// the text in a colour, when the renderer uses colour
     fn paint(&self, text: &str, color: Color) -> String {
         if self.color {
             use ariadne::Fmt;
@@ -131,7 +118,6 @@ impl<'a> Renderer<'a> {
     }
 }
 
-/// the ariadne report kind of a severity. A note is ariadne's "Advice"
 fn kind(severity: Severity) -> ReportKind<'static> {
     match severity {
         Severity::Error => ReportKind::Error,
@@ -140,7 +126,6 @@ fn kind(severity: Severity) -> ReportKind<'static> {
     }
 }
 
-/// the colour of the header and primary labels of a severity
 fn severity_color(severity: Severity) -> Color {
     match severity {
         Severity::Error => Color::Red,
@@ -154,7 +139,6 @@ mod tests {
     use super::*;
     use crate::Span;
 
-    /// rendering without colour, so snapshots are plain text
     fn render(sources: &SourceMap, diagnostic: &Diagnostic) -> String {
         let mut out = Vec::new();
         Renderer::new(sources, false)

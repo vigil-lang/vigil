@@ -1,12 +1,4 @@
-//! this module defines the operations of the web playground on one source
-//! file, with JSON results: [`compile`], [`run`], [`format`](format()) and
-//! [`stdlib`]. All but [`stdlib`] return an object with a boolean `ok`, and
-//! an `error` message when it is false. They live here, not in `vigil-wasm`,
-//! so `cargo test` covers them.
-//!
-//! There is no clang in the browser, so we show LLVM IR for every program
-//! and eBPF code only for XDP and TC programs in Vigil Core, which can also
-//! run on a packet with [`crate::interp`].
+//! The operations of the web playground on one source file, with JSON results.
 
 use serde_json::{Value, json};
 use vigil_diagnostics::{Diagnostics, SourceMap};
@@ -16,17 +8,14 @@ use vigil_sema::program::ProgramKind;
 
 use crate::{Module, interp};
 
-/// the file name of the playground in diagnostics
 pub const FILE_NAME: &str = "playground.vg";
 
-/// the settings of a compilation
 #[derive(Clone, Debug)]
 pub struct Settings {
-    /// the target kernel, as `6.1` or `linux-6.1`
     pub kernel: String,
-    /// the architecture, `x86_64` or `aarch64`
+
     pub arch: String,
-    /// whether to run the optimizations of the code generator
+
     pub optimize: bool,
 }
 
@@ -41,8 +30,6 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// the kernel profile of the settings, or a message saying which one is
-    /// wrong
     fn profile(&self) -> Result<Profile, String> {
         let kernel: KernelVersion = self
             .kernel
@@ -56,19 +43,15 @@ impl Settings {
     }
 }
 
-/// an analyzed source, the start of every operation
 struct Session {
     sources: SourceMap,
     diags: Diagnostics,
     file: vigil_diagnostics::FileId,
-    /// `None` when the source has a syntax error
+
     analysis: Option<vigil_sema::Analysis>,
     profile: Profile,
 }
 
-/// creating the [`Session`] of a source, as the module `playground`, with
-/// the built-in standard library and no kernel BTF. Fails if the settings
-/// are wrong.
 fn session(source: &str, settings: &Settings) -> Result<Session, String> {
     let profile = settings.profile()?;
     let mut sources = SourceMap::new();
@@ -86,22 +69,14 @@ fn session(source: &str, settings: &Settings) -> Result<Session, String> {
     })
 }
 
-/// the line, from 1, where a span starts
 fn line_of(s: &Session, span: vigil_diagnostics::Span) -> usize {
     crate::line_col(s.sources.get(span.file).text(), span.start as usize).0
 }
 
-/// the result of an operation that failed as a whole
 fn error(message: impl Into<String>) -> Value {
     json!({ "ok": false, "error": message.into() })
 }
 
-/// compiling `source`: diagnostics, programs, maps, LLVM IR and the
-/// certified backend result of each XDP and TC program
-///
-/// Programs, maps and code are there only when the analysis has no errors.
-/// A program the certified backend rejects is not an error of the source:
-/// its entry gets `ok` false and the rendered diagnostic.
 pub fn compile(source: &str, settings: &Settings) -> Value {
     let mut s = match session(source, settings) {
         Ok(s) => s,
@@ -136,8 +111,7 @@ pub fn compile(source: &str, settings: &Settings) -> Value {
             }
             Err(errors) => s.diags.extend(errors),
         }
-        // we skip non packet programs, because they cannot be in Vigil Core.
-        // `certify` and `programs` use the same order, so the zip is safe
+
         let kinds = crate::programs(analysis).into_iter().map(|p| p.info.kind);
         for (result, kind) in crate::certify(analysis).into_iter().zip(kinds) {
             if !matches!(kind, ProgramKind::Xdp | ProgramKind::Tc) {
@@ -182,10 +156,6 @@ pub fn compile(source: &str, settings: &Settings) -> Value {
     })
 }
 
-/// running the program `name` of `source`, compiled by the certified
-/// backend, on a packet in hex. It gives the returned value, the verdict,
-/// the step count and the packet after the run. We run the code for the
-/// model of the formalization, which is what [`interp`] executes.
 pub fn run(source: &str, settings: &Settings, name: &str, packet_hex: &str) -> Value {
     let s = match session(source, settings) {
         Ok(s) => s,
@@ -201,8 +171,7 @@ pub fn run(source: &str, settings: &Settings, name: &str, packet_hex: &str) -> V
         Ok(p) => p,
         Err(e) => return error(format!("invalid packet: {e}; {}", interp::HEX_FORMAT)),
     };
-    // `certify` uses the order of `programs`, so we report the diagnostic
-    // of `name`, not of the first program outside Vigil Core
+
     let found = crate::programs(analysis)
         .into_iter()
         .zip(crate::certify(analysis))
@@ -220,8 +189,6 @@ pub fn run(source: &str, settings: &Settings, name: &str, packet_hex: &str) -> V
     let kind = program.desc.info.kind;
     match interp::run(&program.model_code, &mut packet) {
         Ok(outcome) => {
-            // the model code always returns XDP verdicts, so for TC we
-            // give the value and name of the TC one
             let (value, verdict) = interp::verdict(kind, outcome.value);
             json!({
                 "ok": true,
@@ -235,8 +202,6 @@ pub fn run(source: &str, settings: &Settings, name: &str, packet_hex: &str) -> V
     }
 }
 
-/// formatting `source`, unless it has syntax errors. If the output means
-/// another program, it is a formatter bug and we report it as one.
 pub fn format(source: &str) -> Value {
     match vigil_syntax::fmt::format(source) {
         Ok(text) => json!({ "ok": true, "text": text }),
@@ -249,8 +214,6 @@ pub fn format(source: &str) -> Value {
     }
 }
 
-/// the standard library modules as `[{path, source}]`, for the playground
-/// docs
 pub fn stdlib() -> Value {
     vigil_sema::stdlib::MODULES
         .iter()
@@ -282,8 +245,6 @@ def first_byte(ctx: XdpContext) -> XdpAction:
         assert_eq!(out["certified"][0]["ok"], true, "{}", out["certified"][0]);
     }
 
-    /// a program outside Vigil Core defined first must not block running a
-    /// Core program defined after it
     #[test]
     fn runs_the_program_asked_for() {
         let source = "\
@@ -311,13 +272,11 @@ def first_byte(ctx: XdpContext) -> XdpAction:
         assert_eq!(drop["verdict"], "XDP_DROP", "{drop}");
         let pass = run(FILTER, &s, "first_byte", "01");
         assert_eq!(pass["verdict"], "XDP_PASS", "{pass}");
-        // too short for the byte at offset 0, so `?` returns and the XDP
-        // program passes the packet
+
         let empty = run(FILTER, &s, "first_byte", "");
         assert_eq!(empty["verdict"], "XDP_PASS", "{empty}");
     }
 
-    // a bad packet names the bad character and gives the format
     #[test]
     fn reports_bad_packets() {
         let out = run(FILTER, &Settings::default(), "first_byte", "ff zz");
@@ -329,8 +288,6 @@ def first_byte(ctx: XdpContext) -> XdpAction:
         );
     }
 
-    // Core has no array values, so `b = a` is exported as a copy of each
-    // element, and `b[0] = 9` leaves `a` alone
     #[test]
     fn copies_arrays() {
         let source = "\
@@ -350,8 +307,6 @@ def copies(ctx: XdpContext) -> XdpAction:
         assert_eq!(out["verdict"], "XDP_DROP", "{out}");
     }
 
-    // an abort (here an index out of bounds) returns 0 for every kind, so
-    // a TC program gives `TC_ACT_OK`; a drop gives `TC_ACT_SHOT`, 2
     #[test]
     fn names_tc_verdicts() {
         let source = "\
@@ -373,7 +328,6 @@ def pick(ctx: TcContext) -> TcAction:
         assert_eq!(drop["value"], 2, "{drop}");
     }
 
-    // the error points at `range(0, 4)`, not at the loop and what follows
     #[test]
     fn range_errors_point_at_the_range() {
         let source = "\
@@ -404,8 +358,6 @@ def count(ctx: XdpContext) -> XdpAction:
         assert_eq!(d["labels"][0]["line"], 2, "{d}");
     }
 
-    // a program with a map is outside Vigil Core, but we still get the
-    // LLVM IR and the maps
     #[test]
     fn programs_with_maps_still_get_ir() {
         let source = std::fs::read_to_string(concat!(

@@ -1,11 +1,8 @@
-//! `vigil core` and `vigil simulate` on single files: they agree with the
-//! certified backend on what is in Vigil Core, and name the verdicts of the
-//! program kind
+//! Tests of vigil core and vigil simulate on single files.
 
 use std::path::PathBuf;
 use std::process::{Command, Output};
 
-/// writing `source` to a fresh `.vg` file
 fn file(name: &str, source: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("vigil-certified-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -29,8 +26,6 @@ fn vigil(args: &[&str]) -> (Output, String) {
     (out, text)
 }
 
-// an abort is `TC_ACT_OK` (0) for TC, and a drop `TC_ACT_SHOT` (2), not
-// the XDP names
 #[test]
 fn simulate_names_tc_verdicts() {
     let path = file(
@@ -55,7 +50,6 @@ def pick(ctx: TcContext) -> TcAction:
     assert!(text.contains("returned 0 (TC_ACT_OK)"), "{text}");
 }
 
-// a whole array assigned to another is copied element by element
 #[test]
 fn core_exports_array_copies() {
     let path = file(
@@ -83,8 +77,6 @@ def copies(ctx: XdpContext) -> XdpAction:
     assert!(text.contains("(XDP_DROP)"), "{text}");
 }
 
-// `core` rejects a package with a map as `build --certified` does, with
-// the same code
 #[test]
 fn core_rejects_maps() {
     let path = file(
@@ -107,7 +99,6 @@ def pass_all(ctx: XdpContext) -> XdpAction:
     );
 }
 
-// a construct outside Vigil Core is `E0501`, as in `build --certified`
 #[test]
 fn core_rejects_with_the_certified_code() {
     let path = file(
@@ -131,8 +122,6 @@ def count(ctx: XdpContext) -> XdpAction:
     );
 }
 
-// `--certified --emit ir` is rejected before the analysis, so the type
-// error of the file is not reported
 #[test]
 fn certified_has_no_ir() {
     let path = file("noir", "def f() -> u32:\n    return true\n");
@@ -164,7 +153,6 @@ def second(ctx: XdpContext) -> XdpAction:
     return XdpAction.DROP
 ";
 
-// a bad packet has its own code and points at the bad digit
 #[test]
 fn simulate_rejects_bad_packets() {
     let path = file("packet", TWO_PROGRAMS);
@@ -185,7 +173,6 @@ fn simulate_rejects_bad_packets() {
     );
 }
 
-// a missing or unknown `--program` is a wrong option, not an I/O error
 #[test]
 fn chooses_programs_by_name() {
     let path = file("choose", TWO_PROGRAMS);

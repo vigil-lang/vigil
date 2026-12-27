@@ -1,13 +1,5 @@
-//! this crate defines the compiler pipeline without a file system or
-//! external programs, shared by the `vigil` command and `vigil-wasm` (the
-//! browser has neither), so the two cannot drift apart.
-//!
-//! - [`analyze`]: parsing and analysis, with the standard library from
-//!   [`embedded_std`] or one loaded by the caller
-//! - [`codegen_options`]: the LLVM codegen options of a kernel profile
-//! - [`certify`] and [`certified_object`]: the certified backend, through
-//!   Vigil Core, and its ELF object
-//! - [`render`] and [`diagnostics_json`]: diagnostics as text or JSON
+//! The compiler pipeline without a file system, shared by the vigil command and
+//! the WebAssembly build.
 
 pub mod interp;
 pub mod playground;
@@ -22,13 +14,8 @@ use vigil_target::{Feature, Profile};
 
 pub use vigil_codegen_llvm::{cost, disasm};
 
-/// a module being compiled: its file and its module path
-/// (`src/net/parse.vg` is `["net", "parse"]`)
 pub type Module = (FileId, Vec<String>);
 
-/// adding the built-in standard library to `sources`, with module paths
-/// starting with `std`, ready for [`analyze`]. Its files are named
-/// `<std>/net.vg` and so on, because they are not on disk.
 pub fn embedded_std(sources: &mut SourceMap) -> Vec<Module> {
     stdlib::MODULES
         .iter()
@@ -39,17 +26,6 @@ pub fn embedded_std(sources: &mut SourceMap) -> Vec<Module> {
         .collect()
 }
 
-/// the analysis of `modules` together with the standard library `std`, or
-/// `None` if there is a syntax error
-///
-/// `std` is usually [`embedded_std`], but a caller may load another one,
-/// with paths starting with `std`. Only these modules have the privileges
-/// of the standard library (`@helper`, `@context`), and a module of
-/// `modules` whose path starts with `std` is an error. A module the
-/// compiler needs and `std` lacks is reported as an import error. With
-/// type errors we still return the analysis. All errors go in `diags`,
-/// sorted by location.
-
 pub fn analyze(
     modules: &[Module],
     std: &[Module],
@@ -58,8 +34,6 @@ pub fn analyze(
     sources: &mut SourceMap,
     diags: &mut Diagnostics,
 ) -> Option<Analysis> {
-    // only the modules of `std` have the privileges of the standard library,
-    // whatever the paths of the others
     let all = modules
         .iter()
         .map(|m| (m, false))
@@ -78,8 +52,7 @@ pub fn analyze(
             std: is_std,
         });
     }
-    // we stop on syntax errors, because the analysis would mostly report
-    // their consequences and hide the real error
+
     if diags.has_errors() {
         diags.sort_by_location();
         return None;
@@ -95,7 +68,6 @@ pub fn analyze(
     Some(analysis)
 }
 
-/// the LLVM codegen options for the kernels of `profile`
 pub fn codegen_options(profile: &Profile, optimize: bool) -> vigil_codegen_llvm::Options {
     vigil_codegen_llvm::Options {
         probe_read_kernel: profile.supports(Feature::ProbeReadKernel),
@@ -107,28 +79,22 @@ pub fn codegen_options(profile: &Profile, optimize: bool) -> vigil_codegen_llvm:
     }
 }
 
-/// a program compiled by the certified backend, through Vigil Core
 #[derive(Debug)]
 pub struct Certified {
-    /// name, kind and location of the program
     pub desc: ProgramDesc,
-    /// its export to Vigil Core
+
     pub core: vigil_core::Program,
-    /// the code for Linux, with the XDP or TC context
+
     pub code: Vec<u8>,
-    /// the code for the eBPF model of the Lean formalization, where the
-    /// packet bounds are 64-bit words at offsets 0 and 8 of the context.
-    /// This is what [`interp`] runs.
+
     pub model_code: Vec<u8>,
 }
 
-/// what Vigil Core has, as a note for the certified backend diagnostics
 pub const CORE_SUBSET: &str = "Vigil Core has XDP and TC programs over integers, `bool` and local \
      arrays of integers: `if`, `for i in range(N)`, the bytes of the packet \
      (`ctx.parse[Byte](offset)?.value`) and its length, and verdicts; no \
      maps, helpers, structs, enums, `Option`, function calls or tail calls";
 
-/// the programs of `analysis` in definition order, without tests
 pub fn programs(analysis: &Analysis) -> Vec<ProgramDesc> {
     let mut programs: Vec<_> = analysis
         .programs
@@ -149,13 +115,6 @@ pub fn programs(analysis: &Analysis) -> Vec<ProgramDesc> {
         .collect()
 }
 
-/// compiling each program of `analysis` with the certified backend,
-/// `vigil-codegen-bpf`, without LLVM. A program outside Vigil Core gives a
-/// diagnostic.
-///
-/// If the package defines a map, every program fails with the same error at
-/// the first map, even if it does not use it. Each program is compiled
-/// twice, for its kernel target and for the model of the formalization.
 pub fn certify(analysis: &Analysis) -> Vec<Result<Certified, Diagnostic>> {
     let mut functions: Vec<_> = analysis
         .programs
@@ -214,7 +173,6 @@ pub fn certify(analysis: &Analysis) -> Vec<Result<Certified, Diagnostic>> {
         .collect()
 }
 
-/// the ELF object of certified programs, each in the section of its kind
 pub fn certified_object(programs: &[Certified]) -> Vec<u8> {
     let sections: Vec<String> = programs.iter().map(|p| p.desc.info.section()).collect();
     let parts: Vec<(&str, &str, &[u8])> = programs
@@ -225,18 +183,13 @@ pub fn certified_object(programs: &[Certified]) -> Vec<u8> {
     vigil_codegen_bpf::elf::objects(&parts)
 }
 
-/// the diagnostics as text, as the command line shows them, with or
-/// without colours
 pub fn render(sources: &SourceMap, diags: &Diagnostics, color: bool) -> String {
     let mut out = Vec::new();
-    // writing to a vector does not fail
+
     let _ = Renderer::new(sources, color).render_all(diags, &mut out);
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// line and column of a byte offset, both from 1, the column in characters.
-/// An offset past the end or inside a character is moved back, so a stale
-/// span never panics.
 pub fn line_col(text: &str, offset: usize) -> (usize, usize) {
     let offset = offset.min(text.len());
     let before = &text[..floor_char_boundary(text, offset)];
@@ -245,8 +198,6 @@ pub fn line_col(text: &str, offset: usize) -> (usize, usize) {
     (line, before[start..].chars().count() + 1)
 }
 
-/// the last char boundary at or before `offset`, which must be at most the
-/// length of `text`
 fn floor_char_boundary(text: &str, mut offset: usize) -> usize {
     while !text.is_char_boundary(offset) {
         offset -= 1;
@@ -254,7 +205,6 @@ fn floor_char_boundary(text: &str, mut offset: usize) -> usize {
     offset
 }
 
-/// a span as JSON: the file, and start and end as lines and columns
 pub fn span_json(sources: &SourceMap, span: Span) -> serde_json::Value {
     let file = sources.get(span.file);
     let (line, col) = line_col(file.text(), span.start as usize);
@@ -268,8 +218,6 @@ pub fn span_json(sources: &SourceMap, span: Span) -> serde_json::Value {
     })
 }
 
-/// the diagnostics as JSON, for editors and the playground, with labels as
-/// in [`span_json`]
 pub fn diagnostics_json(sources: &SourceMap, diags: &Diagnostics) -> serde_json::Value {
     let list: Vec<_> = diags
         .iter()
@@ -306,8 +254,6 @@ pub fn diagnostics_json(sources: &SourceMap, diags: &Diagnostics) -> serde_json:
 mod tests {
     use super::*;
 
-    /// a module the caller adds to the standard library is imported like a
-    /// built-in one, as a `std` dependency needs
     #[test]
     fn analyzes_with_a_library_of_the_caller() {
         let mut sources = SourceMap::new();
@@ -331,7 +277,6 @@ mod tests {
         assert!(analysis.is_some());
         assert!(!diags.has_errors(), "{}", render(&sources, &diags, false));
 
-        // without it, the import is an error
         let mut sources = SourceMap::new();
         let mut diags = Diagnostics::new();
         let main = sources.add("main.vg", "from std.extra import double\n");
@@ -348,8 +293,6 @@ mod tests {
         assert!(diags.has_errors());
     }
 
-    /// the privileges of the standard library (`@helper` here) come from
-    /// the `std` argument, not from a path starting with `std`
     #[test]
     fn only_the_std_argument_is_the_standard_library() {
         let helper = "@helper(14)\ndef my_pid() -> u64: ...\n";

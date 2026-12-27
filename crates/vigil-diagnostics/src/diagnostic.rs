@@ -1,11 +1,7 @@
-//! this module defines diagnostics and the collection a phase reports
-//! them in. A [`Diagnostic`] is built in one expression, with
-//! [`Diagnostic::error`] (or a sibling) followed by the `with_*` methods.
+//! Diagnostics and the collection a phase reports them in.
 
 use crate::source::Span;
 
-/// how bad a diagnostic is. Only [`Severity::Error`] counts for
-/// [`Diagnostics::has_errors`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Severity {
     Error,
@@ -13,35 +9,30 @@ pub enum Severity {
     Note,
 }
 
-/// a message attached to a span of the source
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Label {
     pub span: Span,
-    /// what to say at the span. If empty, the span is just underlined
+
     pub message: String,
-    /// true when the label marks where the problem is, false when it only
-    /// gives context. See [`Diagnostic::anchor`]
+
     pub primary: bool,
 }
 
-/// a problem found in a program or a project: what is wrong, where, and
-/// how to fix it
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
     pub severity: Severity,
-    /// one of the codes of [`crate::codes`]
+
     pub code: Option<&'static str>,
-    /// the headline of the report
+
     pub message: String,
     pub labels: Vec<Label>,
-    /// facts explaining the problem, each shown as a `Note:` line
+
     pub notes: Vec<String>,
-    /// ways to fix it, each shown as a `Help:` line
+
     pub help: Vec<String>,
 }
 
 impl Diagnostic {
-    /// a diagnostic with a message and nothing else
     pub fn new(severity: Severity, message: impl Into<String>) -> Self {
         Diagnostic {
             severity,
@@ -70,7 +61,6 @@ impl Diagnostic {
         self
     }
 
-    /// adding a label on where the problem is
     pub fn with_primary(mut self, span: Span, message: impl Into<String>) -> Self {
         self.labels.push(Label {
             span,
@@ -80,7 +70,6 @@ impl Diagnostic {
         self
     }
 
-    /// adding a label that gives context
     pub fn with_secondary(mut self, span: Span, message: impl Into<String>) -> Self {
         self.labels.push(Label {
             span,
@@ -100,9 +89,6 @@ impl Diagnostic {
         self
     }
 
-    /// the span the report is anchored at: the first primary label, or else
-    /// the first label. `None` when there are no labels, and then no source
-    /// excerpt is rendered
     pub fn anchor(&self) -> Option<Span> {
         self.labels
             .iter()
@@ -116,7 +102,6 @@ impl Diagnostic {
     }
 }
 
-/// the diagnostics of a phase, in the order they were reported
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Diagnostics {
     items: Vec<Diagnostic>,
@@ -131,7 +116,6 @@ impl Diagnostics {
         self.items.push(diagnostic);
     }
 
-    /// appending the diagnostics of another phase after these
     pub fn extend(&mut self, other: Diagnostics) {
         self.items.extend(other.items);
     }
@@ -156,15 +140,11 @@ impl Diagnostics {
         self.items.iter()
     }
 
-    /// sorting by file and position. The sort is stable, so diagnostics at
-    /// the same place keep their order. Those without a location come first
     pub fn sort_by_location(&mut self) {
         self.items
             .sort_by_key(|d| d.anchor().map(|s| (s.file, s.start)));
     }
 
-    /// removing repeated diagnostics. Only adjacent ones are removed, so
-    /// call [`Self::sort_by_location`] first
     pub fn dedup(&mut self) {
         self.items.dedup();
     }

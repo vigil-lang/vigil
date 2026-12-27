@@ -1,36 +1,11 @@
-//! this crate compiles Vigil Core to eBPF instructions, without LLVM. The
-//! entry point is [`compile_for`], and [`elf`] wraps the result in an object.
-//!
-//! It is the compiler of the Lean formalization of Vigil,
-//! instruction for instruction: both give the same bytes, which the model
-//! verifier checks. A change here and not in Lean breaks that, so the
-//! comments give the Lean names.
-//!
-//! The shape of the code:
-//!
-//! - `data` and `data_end` are loaded once in `r7` and `r8`. For TC the
-//!   context is also kept in `r6`, for `ctx.len()`
-//! - expressions use `r0`-`r5` and `r9`, one register per nesting level, so
-//!   seven levels at most
-//! - every local, array element and loop counter has its own zeroed 8-byte
-//!   stack slot
-//! - results are sign or zero extended to 64 bits after any operation that
-//!   can leave other bits, as in the Lean semantics
-//! - packet bytes only at constant offsets, each with a bounds check, and an
-//!   access past the end passes the packet
-//! - arrays are indexed by a chain of comparisons, so every stack access is
-//!   at a constant offset. Out of bounds aborts
-//! - a loop keeps its counter in a stack slot and jumps back to its head
+//! Compiles Vigil Core to eBPF instructions, without LLVM.
 
 pub mod elf;
 
 use vigil_core::{Action, BinOp, Bits, Expr, IntTy, Program, Stmt, Ty, UnOp};
 
-/// the first offset a program can't reach, `maxPacketOffset` in Lean. An
-/// access here or beyond passes the packet
 const MAX_PACKET_OFFSET: u64 = 0xFFFF;
 
-/// the registers we use. `r6` only keeps the context, for TC
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reg {
     R0 = 0,
@@ -46,8 +21,6 @@ enum Reg {
     R10,
 }
 
-/// the registers for expressions, by depth. These are the ones left after
-/// the packet bounds (`r7`, `r8`) and the frame pointer (`r10`)
 const TEMPS: [Reg; 7] = [
     Reg::R0,
     Reg::R1,
@@ -58,8 +31,6 @@ const TEMPS: [Reg; 7] = [
     Reg::R9,
 ];
 
-/// an instruction slot, the fields of its 8-byte encoding. An `lddw` takes
-/// two slots, the second with the upper half of the constant
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Insn {
     opcode: u8,
@@ -69,8 +40,6 @@ struct Insn {
     imm: i32,
 }
 
-/// the opcode parts we use: class (`ALU64`, `JMP`), source (`K` immediate,
-/// `X` register), operation, and the full opcodes of loads and stores
 mod op {
     pub const ALU64: u8 = 0x07;
     pub const JMP: u8 = 0x05;
@@ -199,8 +168,6 @@ fn store(code: u8, dst: Reg, off: i64, src: Reg) -> Insn {
     }
 }
 
-/// the offset of stack slot `k` from `r10`. Slot 0 is just below the frame
-/// pointer
 fn slot_off(k: usize) -> i64 {
     -8 * (k as i64 + 1)
 }
@@ -222,7 +189,6 @@ fn bits(b: Bits) -> u32 {
     }
 }
 
-/// `v` as an integer of type `t`, extended to 64 bits (`IntTy.norm` in Lean)
 fn norm_value(t: IntTy, v: u64) -> u64 {
     let b = bits(t.bits);
     if b == 64 {
@@ -236,11 +202,6 @@ fn norm_value(t: IntTy, v: u64) -> u64 {
     }
 }
 
-/// normalizing register `r` for type `t`, as [`norm_value`]: nothing for 64
-/// bits, a mask for narrow unsigned types, two shifts otherwise
-///
-/// `u32` uses the shifts too, because immediates are sign extended, so the
-/// mask `0xFFFF_FFFF` would be all ones
 fn norm(t: IntTy, r: Reg) -> Vec<Insn> {
     let b = bits(t.bits);
     match (t.signed, b) {
@@ -254,8 +215,6 @@ fn norm(t: IntTy, r: Reg) -> Vec<Insn> {
     }
 }
 
-/// loading `c` in `r`: a `mov` if it fits a sign-extended 32-bit immediate,
-/// an `lddw` otherwise
 fn load_const(r: Reg, c: u64) -> Vec<Insn> {
     let signed = c as i64;
     if (-(1i64 << 31)..(1i64 << 31)).contains(&signed) {
@@ -280,12 +239,10 @@ fn load_const(r: Reg, c: u64) -> Vec<Insn> {
     }
 }
 
-/// `r` as a boolean: 0 stays 0, anything else becomes 1
 fn to_bool(r: Reg) -> Vec<Insn> {
     vec![jmp_k(op::JEQ, r, 0, 1), alu_k(op::MOV, r, 1)]
 }
 
-/// setting `r` to 1 if the jump `code` on `r` and `rb` is taken, 0 otherwise
 fn compare(code: u8, r: Reg, rb: Reg) -> Vec<Insn> {
     vec![
         jmp_x(code, r, rb, 2),
@@ -295,13 +252,10 @@ fn compare(code: u8, r: Reg, rb: Reg) -> Vec<Insn> {
     ]
 }
 
-/// returning the XDP verdict `a`. This is the only place that emits an
-/// `exit`, and [`compile_for`] relies on it to rewrite verdicts per target
 fn exit_with(a: Action) -> Vec<Insn> {
     vec![alu_k(op::MOV, Reg::R0, i64::from(a.value())), exit()]
 }
 
-/// does `e` read nothing (no local, array, packet byte or length)?
 fn closed(e: &Expr) -> bool {
     match e {
         Expr::Lit { .. } | Expr::Bool { .. } => true,
@@ -311,10 +265,6 @@ fn closed(e: &Expr) -> bool {
     }
 }
 
-/// the value of a closed expression, `eval [] []` in Lean
-///
-/// [`expr`] folds every closed expression, and this also gives the constant
-/// packet offsets that the bounds checks need
 fn constant(e: &Expr) -> Option<u64> {
     if !closed(e) {
         return None;
@@ -322,8 +272,6 @@ fn constant(e: &Expr) -> Option<u64> {
     eval(e)
 }
 
-/// the value of an expression, `None` if it reads a local, an array or the
-/// packet. `and` and `or` short-circuit, like their compiled code
 fn eval(e: &Expr) -> Option<u64> {
     Some(match e {
         Expr::Lit { t, value } => norm_value(*t, *value as i64 as u64),
@@ -366,11 +314,6 @@ fn eval(e: &Expr) -> Option<u64> {
     })
 }
 
-/// a binary operation on two values of type `t`, `binop` in Lean
-///
-/// corner cases as in eBPF: division by zero gives 0, remainder by zero
-/// gives the dividend, and shift counts are modulo the width. [`eval`]
-/// handles `and` and `or` itself, to short-circuit.
 fn binop(op: BinOp, t: IntTy, a: u64, b: u64) -> u64 {
     let w = bits(t.bits);
     let shift = (b % u64::from(w)) as u32;
@@ -419,12 +362,6 @@ fn len(code: &[Insn]) -> i64 {
     code.len() as i64
 }
 
-/// reading the packet byte at offset `n` into `r`
-///
-/// first the bounds check the verifiers (Linux and model) need: if
-/// `data + n + 1` is past `data_end`, we pass the packet. At
-/// [`MAX_PACKET_OFFSET`] or beyond we read nothing. Load offsets are signed
-/// 16 bits, so from `0x7fff` on we compute the address in `r`.
 fn packet_byte(r: Reg, n: u64) -> Vec<Insn> {
     if n >= MAX_PACKET_OFFSET {
         return exit_with(Action::Pass);
@@ -447,12 +384,6 @@ fn packet_byte(r: Reg, n: u64) -> Vec<Insn> {
     code
 }
 
-/// signed division (`DIV`) or remainder (`MOD`) of `r` by `rb`, from the
-/// unsigned operations, which are all eBPF has
-///
-/// we take absolute values, divide, and negate the result when needed. `rs`
-/// keeps the sign: the xor of the operands for a division, the dividend
-/// for a remainder. `rb` is overwritten.
 fn signed_div_mod(code: u8, t: IntTy, r: Reg, rb: Reg, rs: Reg) -> Vec<Insn> {
     let mut out = if code == op::DIV {
         vec![alu_x(op::MOV, rs, r), alu_x(op::XOR, rs, rb)]
@@ -472,13 +403,6 @@ fn signed_div_mod(code: u8, t: IntTy, r: Reg, rb: Reg, rs: Reg) -> Vec<Insn> {
     out
 }
 
-/// a binary operation of type `t` on `r` and `rb`, result in `r`. `rs` is
-/// scratch for signed division
-///
-/// we normalize only what can leave bits outside the type. Bitwise ops,
-/// unsigned division and remainder and right shifts keep values normalized.
-/// Shift counts are masked first, as in [`binop`]. `and` and `or` give
-/// nothing here, [`expr`] compiles them with jumps.
 fn bin_code(op_: BinOp, t: IntTy, r: Reg, rb: Reg, rs: Reg) -> Vec<Insn> {
     let shift_mask = alu_k(op::AND, rb, i64::from(bits(t.bits)) - 1);
     let with_norm = |first: Insn| {
@@ -514,19 +438,16 @@ fn bin_code(op_: BinOp, t: IntTy, r: Reg, rb: Reg, rs: Reg) -> Vec<Insn> {
     }
 }
 
-/// where the locals live on the stack
 struct Frame {
-    /// the slot of each local, for an array the slot of element 0
     slots: Vec<usize>,
-    /// the length of each array local, 0 for the others
+
     lens: Vec<usize>,
-    /// the first slot of the loop counters, one per nesting level
+
     counters: usize,
-    /// where the code runs, for the code of `ctx.len()`
+
     target: Target,
 }
 
-/// the register of depth `d`, or an error past the seven we have
 fn tmp(d: usize) -> Result<Reg, String> {
     TEMPS
         .get(d)
@@ -534,16 +455,9 @@ fn tmp(d: usize) -> Result<Reg, String> {
         .ok_or_else(|| "an expression too deep (more than 7 registers)".to_string())
 }
 
-/// error for a packet byte at a variable offset, which neither this backend
-/// nor the model reads, while the LLVM backend does
 const VARIABLE_OFFSET: &str =
     "a packet byte at a variable offset (the certified backend reads only constant offsets)";
 
-/// comparing `idx` with every index of array `a`, each followed by `access`
-/// to that slot. Out of bounds aborts
-///
-/// each link is three instructions, so the jump ending a link skips the
-/// following links and the abort
 fn element_chain(f: &Frame, a: usize, idx: Reg, access: impl Fn(usize) -> Insn) -> Vec<Insn> {
     let n = f.lens[a];
     let mut code = Vec::new();
@@ -558,8 +472,6 @@ fn element_chain(f: &Frame, a: usize, idx: Reg, access: impl Fn(usize) -> Insn) 
     code
 }
 
-/// compiling `e` into the register of depth `d`, without touching the
-/// registers below
 fn expr(f: &Frame, d: usize, e: &Expr) -> Result<Vec<Insn>, String> {
     let r = tmp(d)?;
     if let Some(c) = constant(e) {
@@ -577,9 +489,7 @@ fn expr(f: &Frame, d: usize, e: &Expr) -> Result<Vec<Insn>, String> {
             Some(n) => packet_byte(r, n),
             None => return Err(VARIABLE_OFFSET.into()),
         },
-        // for TC, `__sk_buff.len` at offset 0 of the context, as the LLVM
-        // backend reads it, because it counts the non linear data too.
-        // Otherwise `data_end - data`, as a `u32`
+
         Expr::Len if f.target == Target::Tc => vec![load(op::LDXW, r, Reg::R6, 0)],
         Expr::Len => {
             let mut code = vec![alu_x(op::MOV, r, Reg::R8), alu_x(op::SUB, r, Reg::R7)];
@@ -606,8 +516,7 @@ fn expr(f: &Frame, d: usize, e: &Expr) -> Result<Vec<Insn>, String> {
             }
             code
         }
-        // `b` is skipped when `a` is 0. Both use the same register, because
-        // `a` is not needed after the test
+
         Expr::Bin {
             op: BinOp::And,
             a,
@@ -621,7 +530,7 @@ fn expr(f: &Frame, d: usize, e: &Expr) -> Result<Vec<Insn>, String> {
             code.extend(to_bool(r));
             code
         }
-        // `b` is skipped and the result is 1 when `a` is not 0
+
         Expr::Bin {
             op: BinOp::Or,
             a,
@@ -659,8 +568,6 @@ fn expr(f: &Frame, d: usize, e: &Expr) -> Result<Vec<Insn>, String> {
     })
 }
 
-/// compiling `s` inside `depth` loops. A loop at that depth keeps its
-/// counter in slot `counters + depth` of the [`Frame`]
 fn stmt(f: &Frame, depth: usize, s: &Stmt) -> Result<Vec<Insn>, String> {
     Ok(match s {
         Stmt::Skip => vec![],
@@ -669,7 +576,7 @@ fn stmt(f: &Frame, depth: usize, s: &Stmt) -> Result<Vec<Insn>, String> {
             code.push(store_slot(f.slots[*x], Reg::R0));
             code
         }
-        // the value first, then the place, as Python evaluates them
+
         Stmt::Store { array, i, e } => {
             let mut code = expr(f, 0, e)?;
             code.extend(expr(f, 1, i)?);
@@ -678,7 +585,7 @@ fn stmt(f: &Frame, depth: usize, s: &Stmt) -> Result<Vec<Insn>, String> {
             }));
             code
         }
-        // same as `packet_byte`, with a store instead of a load
+
         Stmt::PacketStore { offset, e } => {
             let mut code = expr(f, 0, e)?;
             let Some(n) = constant(offset) else {
@@ -720,10 +627,7 @@ fn stmt(f: &Frame, depth: usize, s: &Stmt) -> Result<Vec<Insn>, String> {
             code.extend(cb);
             code
         }
-        // the counter starts at 0 and the head exits once it reaches
-        // `count`. Otherwise `x` gets the counter as a `t`, the body runs
-        // and the counter is incremented before jumping back. It lives on
-        // the stack because the body can use every register
+
         Stmt::Loop { x, t, count, body } => {
             if *count >= 1 << 31 {
                 return Err("a loop of 2^31 iterations or more".into());
@@ -754,8 +658,6 @@ fn stmt(f: &Frame, depth: usize, s: &Stmt) -> Result<Vec<Insn>, String> {
     })
 }
 
-/// the successors of instruction `pc`: none for `exit`, the target of `ja`,
-/// next and target for a conditional jump, and past both slots of `lddw`
 fn successors(code: &[Insn], pc: usize) -> Vec<usize> {
     let Some(i) = code.get(pc) else {
         return vec![];
@@ -773,26 +675,20 @@ fn successors(code: &[Insn], pc: usize) -> Vec<usize> {
     }
 }
 
-/// removing unreachable instructions and retargeting jumps, `removeDead` in
-/// Lean
-///
-/// Linux rejects unreachable instructions, and we leave some: code after a
-/// `return`, the final pass of a body that always returns, and the rest of
-/// a statement after an access past [`MAX_PACKET_OFFSET`].
 fn remove_dead(code: &[Insn]) -> Vec<Insn> {
     let mut seen = vec![false; code.len()];
     let mut todo = vec![0];
     while let Some(pc) = todo.pop() {
         if pc < code.len() && !seen[pc] {
             seen[pc] = true;
-            // the second slot of an `lddw` is kept with the first
+
             if code[pc].opcode == op::LDDW && pc + 1 < code.len() {
                 seen[pc + 1] = true;
             }
             todo.extend(successors(code, pc).into_iter().rev());
         }
     }
-    // the new position of each instruction, and of the end
+
     let mut index = vec![0i64; code.len() + 1];
     let mut n = 0;
     for pc in 0..code.len() {
@@ -802,7 +698,7 @@ fn remove_dead(code: &[Insn]) -> Vec<Insn> {
         }
     }
     index[code.len()] = n;
-    // the second slot of an `lddw` is data, never a jump, whatever its bits
+
     let after_lddw = |pc: usize| pc > 0 && code[pc - 1].opcode == op::LDDW && seen[pc - 1];
     code.iter()
         .enumerate()
@@ -819,7 +715,6 @@ fn remove_dead(code: &[Insn]) -> Vec<Insn> {
         .collect()
 }
 
-/// the deepest loop nesting in `s`, that is the counter slots it needs
 fn loop_depth(s: &Stmt) -> usize {
     match s {
         Stmt::Seq { a, b } | Stmt::Ite { thn: a, els: b, .. } => loop_depth(a).max(loop_depth(b)),
@@ -828,29 +723,20 @@ fn loop_depth(s: &Stmt) -> usize {
     }
 }
 
-/// [`compile_for`] with [`Target::Xdp`] when `kernel`, [`Target::Model`]
-/// otherwise
 pub fn compile(p: &Program, kernel: bool) -> Result<Vec<u8>, String> {
     compile_for(p, if kernel { Target::Xdp } else { Target::Model })
 }
 
-/// where the code runs. Targets differ only in the loads of the packet
-/// bounds, in the verdicts and, for TC, in the code of `ctx.len()`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
-    /// the eBPF model of the Lean formalization: 64-bit bounds at offsets 0
-    /// and 8, XDP verdicts. The interpreter of `vigil-driver` runs it
     Model,
-    /// XDP in Linux: `struct xdp_md`, 32-bit bounds at offsets 0 and 4
+
     Xdp,
-    /// TC in Linux: `struct __sk_buff`, 32-bit bounds at offsets 76 and 80,
-    /// `TC_ACT_*` verdicts, and the length is `__sk_buff.len` at offset 0
+
     Tc,
 }
 
 impl Target {
-    /// the load opcode for the packet bounds and the offsets of `data` and
-    /// `data_end`
     fn bounds(self) -> (u8, i64, i64) {
         match self {
             Target::Model => (op::LDXDW, 0, 8),
@@ -859,12 +745,6 @@ impl Target {
         }
     }
 
-    /// the value returned for `action`
-    ///
-    /// Core has the XDP verdicts. For TC, an abort becomes `TC_ACT_OK` like
-    /// a pass, because the language says an aborting program returns 0 for
-    /// every kind (`ProgramKind::abort_return`), as the LLVM backend does.
-    /// `TX` is an error because TC has no such verdict.
     pub fn verdict(self, action: Action) -> Result<i64, String> {
         match (self, action) {
             (Target::Model | Target::Xdp, a) => Ok(i64::from(a.value())),
@@ -876,16 +756,6 @@ impl Target {
     }
 }
 
-/// the encoded instructions of `p` for `target`
-///
-/// we generate the code once with XDP verdicts, then change the verdicts
-/// for the target. So [`Target::Model`] gets the code of the Lean compiler,
-/// and other targets get the same shape with a few loads and immediates
-/// changed (TC also keeps the context in `r6` and reads its length there).
-///
-/// errors say what the backend can't compile: a too deep expression, a
-/// variable packet offset, a loop of 2^31 iterations or more, too many
-/// locals for the stack, or a program too long for 16-bit jumps.
 pub fn compile_for(p: &Program, target: Target) -> Result<Vec<u8>, String> {
     let mut slots = Vec::new();
     let mut lens = Vec::new();
@@ -900,7 +770,7 @@ pub fn compile_for(p: &Program, target: Target) -> Result<Vec<u8>, String> {
         next += n;
     }
     let total = next + loop_depth(&p.body);
-    // 64 slots of 8 bytes are the 512 bytes of the eBPF stack
+
     if total > 64 {
         return Err(format!(
             "{total} slots of 8 bytes: more than the 512 bytes of the stack"
@@ -917,25 +787,22 @@ pub fn compile_for(p: &Program, target: Target) -> Result<Vec<u8>, String> {
         load(width, Reg::R7, Reg::R1, data),
         load(width, Reg::R8, Reg::R1, data_end),
     ];
-    // here we keep the context for `ctx.len()`, because `r1` is a temporary.
-    // Only TC needs it, so the model gets the code of Lean
+
     if target == Target::Tc {
         code.push(alu_x(op::MOV, Reg::R6, Reg::R1));
     }
-    // zeroing every slot, so none is read before written
+
     code.push(alu_k(op::MOV, Reg::R0, 0));
     code.extend((0..total).map(|k| store_slot(k, Reg::R0)));
     code.extend(stmt(&f, 0, &p.body)?);
-    // a body that ends without `return` passes the packet
+
     code.extend(exit_with(Action::Pass));
-    // jump offsets are signed 16 bits. We check before removing dead code,
-    // which can only make it shorter
+
     if code.len() >= 0x7fff {
         return Err("a program too long for 16-bit jumps".into());
     }
     let mut code = remove_dead(&code);
-    // rewriting the verdicts, the pairs `r0 = action; exit` emitted by
-    // `exit_with`, the only place that emits `exit`
+
     for i in 0..code.len().saturating_sub(1) {
         if code[i + 1] != exit() {
             continue;
@@ -947,8 +814,7 @@ pub fn compile_for(p: &Program, target: Target) -> Result<Vec<u8>, String> {
             code[i] = alu_k(op::MOV, Reg::R0, target.verdict(action)?);
         }
     }
-    // encoding: opcode, src in the high and dst in the low half of the next
-    // byte, then offset and immediate, little-endian
+
     Ok(code
         .iter()
         .flat_map(|i| {
@@ -966,20 +832,16 @@ pub fn compile_for(p: &Program, target: Target) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
-    /// the instructions of encoded code, as opcode and register byte
     fn insns(code: &[u8]) -> Vec<(u8, u8)> {
         code.chunks(8).map(|i| (i[0], i[1])).collect()
     }
 
-    /// `mov r0, imm`, encoded
     fn mov_r0(imm: i32) -> Vec<u8> {
         let mut b = vec![0xb7, 0, 0, 0];
         b.extend(imm.to_le_bytes());
         b
     }
 
-    // an abort returns 0 for every kind, so `TC_ACT_OK` for TC, as in the
-    // LLVM backend
     #[test]
     fn a_tc_abort_returns_ok() {
         let p = Program {
@@ -994,8 +856,6 @@ mod tests {
         assert_eq!(Target::Tc.verdict(Action::Drop), Ok(2));
     }
 
-    // for TC `ctx.len()` is `__sk_buff.len`, read through the context kept
-    // in `r6`, and the other targets compute `data_end - data`
     #[test]
     fn tc_reads_the_length_in_the_context() {
         let p = Program {
@@ -1003,7 +863,7 @@ mod tests {
             body: Stmt::Assign { x: 0, e: Expr::Len },
         };
         let tc = insns(&compile_for(&p, Target::Tc).unwrap());
-        // `mov r6, r1` and `r0 = *(u32 *)(r6 + 0)`
+
         assert!(tc.contains(&(0xbf, 0x16)));
         assert!(tc.contains(&(op::LDXW, 0x60)));
         for target in [Target::Model, Target::Xdp] {
@@ -1012,7 +872,7 @@ mod tests {
                 code.iter()
                     .all(|&(_, regs)| regs & 0x0f != 6 && regs >> 4 != 6)
             );
-            // `r0 -= r7`
+
             assert!(code.contains(&(0x1f, 0x70)));
         }
     }

@@ -1,12 +1,5 @@
-//! this module is the loop of the server: it answers the requests and
-//! handles the notifications of one client, over a [`Connection`].
-//!
-//! Edits only record the new text and mark the document as changed. The
-//! analysis runs when no message is waiting, so a burst of keystrokes is
-//! analyzed once, and before any request, so every answer is about the
-//! current text. Saving a document also builds its project with clang
-//! ([`crate::measure`]), for the measures shown above each program and the
-//! errors of the kernel limits.
+//! The loop of the language server: notifications, diagnostics, builds and
+//! requests.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -43,36 +36,27 @@ pub struct Server {
     conn: Connection,
     pub(crate) world: World,
     pub(crate) encoding: Encoding,
-    /// documents edited since the last analysis
+
     dirty: HashSet<PathBuf>,
-    /// the files we published diagnostics for, by project key, to clear
-    /// the ones that no longer have any
+
     published: HashMap<PathBuf, HashSet<PathBuf>>,
-    /// the cache of the server: the built-in standard library, for "go to
-    /// definition" into it (`std-<version>/`), and the LLVM IR shown
-    /// (`ir/`)
+
     pub(crate) cache: Option<PathBuf>,
-    /// the last build of each project, by project key, while its texts have
-    /// not changed
+
     pub(crate) builds: HashMap<PathBuf, Build>,
-    /// the documents whose project is built at the next analysis
+
     build_next: HashSet<PathBuf>,
-    /// clang, found at the first build
+
     clang: Option<Result<Clang, String>>,
-    /// what the client accepts: `workspace/codeLens/refresh` and
-    /// `window/showDocument`
+
     lens_refresh: bool,
     pub(crate) show_document: bool,
-    /// the id of the next request to the client
+
     next_request: i32,
 }
 
-/// the commands the server runs (`workspace/executeCommand`), each with the
-/// URI of a document as argument: build its project and measure its
-/// programs, or open the LLVM IR of its project
 pub const COMMANDS: &[&str] = &["vigil.build", "vigil.showIr"];
 
-/// what the server can do, given the negotiated encoding
 fn capabilities(encoding: Encoding) -> ServerCapabilities {
     ServerCapabilities {
         position_encoding: Some(encoding.kind()),
@@ -120,22 +104,15 @@ fn capabilities(encoding: Encoding) -> ServerCapabilities {
     }
 }
 
-/// what a server can be given besides its connection
 #[derive(Clone, Debug, Default)]
 pub struct Options {
-    /// the cache of the server, where it writes the built-in standard
-    /// library for "go to definition" (`std-<version>/`) and the LLVM IR it
-    /// shows (`ir/`); `None` for the user's cache (`~/.cache/vigil`)
     pub cache: Option<PathBuf>,
 }
 
-/// serving one client until it asks to exit. The connection is already
-/// open; `run` gives it stdio.
 pub fn serve(conn: Connection) -> Result<(), String> {
     serve_with(conn, Options::default())
 }
 
-/// [`serve`] with options
 pub fn serve_with(conn: Connection, options: Options) -> Result<(), String> {
     let (id, params) = conn.initialize_start().map_err(|e| e.to_string())?;
     let params: InitializeParams = serde_json::from_value(params).map_err(|e| e.to_string())?;
@@ -192,7 +169,6 @@ pub fn serve_with(conn: Connection, options: Options) -> Result<(), String> {
 impl Server {
     fn run(&mut self) -> Result<(), String> {
         loop {
-            // analyze once the burst of messages is over
             if !self.dirty.is_empty() && self.conn.receiver.is_empty() {
                 self.flush();
             }
@@ -227,9 +203,6 @@ impl Server {
         let _ = self.conn.sender.send(message);
     }
 
-    // -----------------------------------------------------------------------
-    // notifications
-
     fn notification(&mut self, n: Notification) {
         match n.method.as_str() {
             DidOpenTextDocument::METHOD => {
@@ -259,7 +232,6 @@ impl Server {
                 };
                 let (path, _) = document_path(p.text_document.uri.as_str());
                 if let Some(doc) = self.world.docs.get_mut(&path) {
-                    // full synchronization: the last change is the whole text
                     if let Some(change) = p.content_changes.into_iter().last() {
                         doc.text = change.text;
                     }
@@ -268,8 +240,6 @@ impl Server {
                 }
             }
             DidSaveTextDocument::METHOD => {
-                // a file changed on disk: every project may see it; the
-                // project of the saved document is also built
                 if let Ok(p) =
                     n.extract::<lsp_types::DidSaveTextDocumentParams>(DidSaveTextDocument::METHOD)
                 {
@@ -292,7 +262,6 @@ impl Server {
                 if let Some(kernel) = kernel_setting(&p.settings)
                     && kernel != self.world.kernel
                 {
-                    // another kernel: every project is checked again
                     self.world.kernel = kernel;
                     self.builds.clear();
                     let paths: Vec<PathBuf> = self.world.docs.keys().cloned().collect();
@@ -308,8 +277,7 @@ impl Server {
                 let (path, on_disk) = document_path(p.text_document.uri.as_str());
                 self.world.docs.remove(&path);
                 self.dirty.remove(&path);
-                // the file is read from disk again, which may change the
-                // diagnostics of its project; a document in memory is gone
+
                 if on_disk {
                     let others: Vec<PathBuf> = self.world.docs.keys().cloned().collect();
                     self.dirty.extend(others);
@@ -323,8 +291,6 @@ impl Server {
         }
     }
 
-    /// analyzing the projects of the changed documents and publishing their
-    /// diagnostics
     fn flush(&mut self) {
         let dirty: Vec<PathBuf> = self.dirty.drain().collect();
         let mut done = HashSet::new();
@@ -332,8 +298,7 @@ impl Server {
             if !self.world.docs.contains_key(&path) {
                 continue;
             }
-            // one analysis per project, even when several of its documents
-            // changed
+
             if let Some(key) = self.world.keys.get(&path)
                 && done.contains(key)
             {
@@ -341,7 +306,7 @@ impl Server {
             }
             let key = self.world.refresh(&path);
             done.insert(key.clone());
-            // the texts changed, so the measures of the last build are stale
+
             self.builds.remove(&key);
             let build = self
                 .world
@@ -356,7 +321,6 @@ impl Server {
         self.build_next.clear();
     }
 
-    /// clang, found once; the error says why it is missing
     fn clang(&mut self) -> Result<&Clang, String> {
         self.clang
             .get_or_insert_with(Clang::discover)
@@ -364,8 +328,6 @@ impl Server {
             .map_err(|e| e.clone())
     }
 
-    /// building the project `key` with clang and keeping the result; asking
-    /// the client to show the new measures
     pub(crate) fn build(&mut self, key: &Path) {
         let Some(snapshot) = self.world.snapshots.get(key).cloned() else {
             return;
@@ -382,14 +344,12 @@ impl Server {
         }
     }
 
-    /// sending a request to the client; its answer is ignored
     pub(crate) fn request_client(&mut self, method: &str, params: impl serde::Serialize) {
         self.next_request += 1;
         let id = lsp_server::RequestId::from(format!("vigil-{}", self.next_request));
         self.send(Message::Request(Request::new(id, method.into(), params)));
     }
 
-    /// a message for the user, in the editor
     pub(crate) fn show_message(&self, typ: MessageType, message: String) {
         self.send(Message::Notification(Notification::new(
             ShowMessage::METHOD.into(),
@@ -397,23 +357,16 @@ impl Server {
         )));
     }
 
-    /// why clang cannot build, if it cannot
     pub(crate) fn clang_missing(&mut self) -> Option<String> {
         self.clang().err()
     }
 
-    // -----------------------------------------------------------------------
-    // diagnostics
-
-    /// publishing the diagnostics of the project `key`, analyzed because of
-    /// the document at `trigger`
     pub(crate) fn publish(&mut self, key: &Path, trigger: &Path) {
         let Some(snapshot) = self.world.snapshots.get(key).cloned() else {
             return;
         };
         let mut by_file: HashMap<PathBuf, Vec<lsp_types::Diagnostic>> = HashMap::new();
-        // the errors of the last build (kernel limits, clang) come after the
-        // ones of the analysis
+
         let built: Vec<Diagnostic> = self
             .builds
             .get(key)
@@ -423,10 +376,10 @@ impl Server {
             let (path, range) = match diag.anchor() {
                 Some(span) => match self.file_path(&snapshot, span) {
                     Some(path) => (path, self.range(&snapshot, span)),
-                    // a diagnostic in the standard library: not the user's
+
                     None => continue,
                 },
-                // a diagnostic of the whole project: on the document
+
                 None => (trigger.to_path_buf(), lsp_types::Range::default()),
             };
             let mut message = diag.message.clone();
@@ -472,8 +425,6 @@ impl Server {
         self.publish_for(key, Some(&snapshot), by_file);
     }
 
-    /// sending the diagnostics of each file, and empty lists for the files
-    /// of the project that had some and no longer do
     fn publish_for(
         &mut self,
         key: &Path,
@@ -508,12 +459,6 @@ impl Server {
         )));
     }
 
-    // -----------------------------------------------------------------------
-    // spans
-
-    /// the path of the file of a span: a file on disk, an open document in
-    /// memory, or a file of the built-in standard library (written to the
-    /// cache). `None` for the standard library when we cannot write it.
     pub(crate) fn file_path(&self, snapshot: &Snapshot, span: Span) -> Option<PathBuf> {
         let source = snapshot.sources.get(span.file);
         if let Some(path) = snapshot.memory.get(&span.file) {
@@ -525,8 +470,6 @@ impl Server {
         None
     }
 
-    /// the location of a span, for "go to definition" and references. The
-    /// built-in standard library is shown from its copy in the cache.
     pub(crate) fn location(&self, snapshot: &Snapshot, span: Span) -> Option<Location> {
         let source = snapshot.sources.get(span.file);
         let uri = match self.file_path(snapshot, span) {
@@ -550,9 +493,6 @@ impl Server {
     pub(crate) fn range(&self, snapshot: &Snapshot, span: Span) -> lsp_types::Range {
         LineIndex::new(snapshot.text(span.file), self.encoding).range(span.range())
     }
-
-    // -----------------------------------------------------------------------
-    // requests
 
     fn request(&mut self, request: Request) -> Response {
         let id = request.id.clone();
@@ -585,7 +525,6 @@ impl Server {
         }
     }
 
-    /// decoding the parameters of a request and calling its handler
     fn with<P, R>(
         &mut self,
         request: Request,
@@ -601,8 +540,6 @@ impl Server {
     }
 }
 
-/// the key of a document: its path for a `file:` URI, else a made-up path
-/// from the URI, with whether it is on disk
 pub(crate) fn document_path(uri: &str) -> (PathBuf, bool) {
     match uri::to_path(uri) {
         Some(path) => (path.canonicalize().unwrap_or(path), true),
@@ -610,10 +547,6 @@ pub(crate) fn document_path(uri: &str) -> (PathBuf, bool) {
     }
 }
 
-/// the setting `vigil.kernel` in the initialization options or a
-/// configuration change, as `{"vigil": {"kernel": "linux-5.15"}}` or
-/// `{"kernel": "5.15"}`: `Some(None)` for no kernel (the manifest's), `None`
-/// when the setting is not there
 fn kernel_setting(settings: &Value) -> Option<Option<vigil_target::KernelVersion>> {
     let value = settings
         .get("vigil")

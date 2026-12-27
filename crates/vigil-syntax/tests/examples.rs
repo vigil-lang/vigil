@@ -1,12 +1,9 @@
-//! tests on the programs of `examples/`: they parse without errors, with
-//! snapshots of trees and canonical forms, and the parser stays lossless
-//! and doesn't panic on every prefix and on many one-character deletions.
+//! Tests on the programs of examples/.
 
 use std::path::{Path, PathBuf};
 
 use vigil_syntax::{parse, pretty};
 
-/// name and text of every `.vg` file of `compiler/examples/`, sorted by name
 fn examples() -> Vec<(String, String)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples");
     let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
@@ -58,7 +55,7 @@ fn every_prefix_parses_losslessly() {
             let prefix = &text[..cut];
             let parse = parse(prefix);
             assert_eq!(parse.syntax().to_string(), prefix, "{name} cut at {cut}");
-            // the typed view must not panic on the broken tree either
+
             let _ = pretty(&parse.tree());
         }
     }
@@ -67,8 +64,6 @@ fn every_prefix_parses_losslessly() {
 #[test]
 fn deleting_characters_never_breaks_the_parser() {
     for (name, text) in examples() {
-        // one character in three, enough to hit every kind of token and
-        // indentation, and much faster than all of them
         for (cut, c) in text.char_indices().step_by(3) {
             let mutated = format!("{}{}", &text[..cut], &text[cut + c.len_utf8()..]);
             let parse = parse(&mutated);

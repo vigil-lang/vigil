@@ -1,47 +1,27 @@
-//! this module implements a small eBPF interpreter, enough to run the code
-//! of the certified backend on a packet, also in the browser. [`run`] uses
-//! the context of [`vigil_codegen_bpf::Target::Model`]: `r1` points to the
-//! packet start and end, as 64-bit words at offsets 0 and 8. So the code
-//! returns XDP verdicts, also for TC ([`verdict`] names them for the kind),
-//! and `ctx.len()` is `data_end - data`, the packet length here because
-//! our packets are linear.
-//!
-//! A fault is what the verifier would reject: a bad access, a store into
-//! the context, a jump out of the program, falling off the end, an ALU
-//! write to `r10` (by an ALU instruction, a load or `lddw`), an unknown instruction or a helper call. We also stop
-//! after [`MAX_STEPS`]. Division by zero is not a fault, as in eBPF. A
-//! fault message starts with the instruction index, from 0 as in
-//! `--emit asm`.
+//! A small eBPF interpreter, to run programs on a packet without a kernel, also
+//! in the browser.
 
 use vigil_codegen_bpf::Target;
 use vigil_core::Action;
 use vigil_sema::program::ProgramKind;
 
-// addresses of the memory regions. They are far apart, so an access that
-// runs off one region cannot land in another
-
-/// address of the context
 const CTX: u64 = 0x1000_0000;
-/// address of the first byte of the packet
+
 const PACKET: u64 = 0x2000_0000;
-/// address of the lowest byte of the stack
+
 const STACK: u64 = 0x3000_0000;
-/// stack size, the same as the kernel
+
 const STACK_SIZE: u64 = 512;
-/// the maximum number of instructions of a run, because code given to
-/// [`run`] may not come from the certified backend and may not end
+
 pub const MAX_STEPS: u64 = 1_000_000;
 
-/// the result of a run that reached `exit`
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outcome {
-    /// `r0` at `exit`
     pub value: u64,
-    /// number of executed instructions
+
     pub steps: u64,
 }
 
-/// the memory of a run: the three regions a program can reach
 struct Memory<'a> {
     ctx: [u8; 16],
     packet: &'a mut [u8],
@@ -49,11 +29,6 @@ struct Memory<'a> {
 }
 
 impl Memory<'_> {
-    /// the `size` bytes at `addr`, or a fault if they are not inside one
-    /// region. A store into the context is a fault too, because the
-    /// verifier rejects it for XDP and for the `__sk_buff` fields the
-    /// certified backend reads
-
     fn region(&mut self, addr: u64, size: u64, store: bool) -> Result<&mut [u8], String> {
         let within = |base: u64, len: u64| addr >= base && addr.wrapping_add(size) <= base + len;
         let access = if store { "store" } else { "load" };
@@ -82,7 +57,6 @@ impl Memory<'_> {
         ))
     }
 
-    /// loading `size` bytes at `addr`, little-endian, zero-extended
     fn load(&mut self, addr: u64, size: u64) -> Result<u64, String> {
         let bytes = self.region(addr, size, false)?;
         let mut word = [0u8; 8];
@@ -90,7 +64,6 @@ impl Memory<'_> {
         Ok(u64::from_le_bytes(word))
     }
 
-    /// storing the low `size` bytes of `value` at `addr`, little-endian
     fn store(&mut self, addr: u64, size: u64, value: u64) -> Result<(), String> {
         let bytes = self.region(addr, size, true)?;
         let n = bytes.len();
@@ -99,11 +72,7 @@ impl Memory<'_> {
     }
 }
 
-/// where `addr` is, for a fault message: an offset in the region it is
-/// closest to, and why it is out of bounds. The stack offset is from `r10`,
-/// as the code writes it
 fn place(addr: u64, packet_len: u64) -> String {
-    // half the distance between two regions
     let near = |base: u64| addr.wrapping_sub(base).wrapping_add(0x0800_0000) < 0x1000_0000;
     let offset = |base: u64| addr.wrapping_sub(base) as i64;
     if near(CTX) {
@@ -127,7 +96,6 @@ fn place(addr: u64, packet_len: u64) -> String {
     }
 }
 
-/// the access size in bytes of a load or store
 fn size_of(opcode: u8) -> u64 {
     match opcode & 0x18 {
         0x00 => 4,
@@ -137,10 +105,6 @@ fn size_of(opcode: u8) -> u64 {
     }
 }
 
-/// an ALU operation on 64 bits, or 32 when `wide` is false. On 32 bits we
-/// truncate the operands and zero-extend the result, as eBPF does. Shifts
-/// are modulo the width, division by zero gives 0 and remainder by zero
-/// gives the dividend.
 fn alu(op: u8, dst: u64, src: u64, wide: bool) -> Result<u64, String> {
     let (bits, mask) = if wide {
         (64, u64::MAX)
@@ -174,8 +138,6 @@ fn alu(op: u8, dst: u64, src: u64, wide: bool) -> Result<u64, String> {
     Ok(r & mask)
 }
 
-/// checking if a conditional jump is taken, on 64 bits, or 32 when `wide`
-/// is false
 fn condition(op: u8, d: u64, s: u64, wide: bool) -> Result<bool, String> {
     let (d, s) = if wide {
         (d, s)
@@ -203,9 +165,6 @@ fn condition(op: u8, d: u64, s: u64, wide: bool) -> Result<bool, String> {
     })
 }
 
-/// running the encoded instructions of `code` on `packet`, which may be
-/// modified. Registers start at zero, except `r1` (the context) and `r10`
-/// (the top of the stack). The error describes the first fault.
 pub fn run(code: &[u8], packet: &mut [u8]) -> Result<Outcome, String> {
     if code.len() % 8 != 0 {
         return Err(format!(
@@ -251,7 +210,7 @@ pub fn run(code: &[u8], packet: &mut [u8]) -> Result<Outcome, String> {
                  at instruction {pc}; the program may loop forever"
             ));
         }
-        // the faults below are of the instruction at `pc`
+
         let here = pc;
         let at = |e: String| format!("instruction {here}: {e}");
         let (opcode, dst, src, off, imm) = insn(pc);
@@ -263,8 +222,7 @@ pub fn run(code: &[u8], packet: &mut [u8]) -> Result<Outcome, String> {
             )));
         }
         let class = opcode & 0x07;
-        // every instruction that writes its destination: ALU, LDX and `lddw`.
-        // r10 is read-only, so writing it is a fault whatever the source
+
         let writes_dst = matches!(class, 0x04 | 0x07 | 0x01) || opcode == 0x18;
         if writes_dst && dst == 10 {
             return Err(at(
@@ -279,14 +237,13 @@ pub fn run(code: &[u8], packet: &mut [u8]) -> Result<Outcome, String> {
             }
         };
         match class {
-            // ALU (32 bits) and ALU64
             0x04 | 0x07 => {
                 let wide = class == 0x07;
                 let s = operand(&r);
                 r[dst] = alu(opcode & 0xf0, r[dst], s, wide).map_err(at)?;
                 pc += 1;
             }
-            // JMP and JMP32. `ja` and `exit` exist only in JMP
+
             0x05 | 0x06 => {
                 let op = opcode & 0xf0;
                 match op {
@@ -310,13 +267,13 @@ pub fn run(code: &[u8], packet: &mut [u8]) -> Result<Outcome, String> {
                     }
                 }
             }
-            // LDX
+
             0x01 => {
                 let addr = r[src].wrapping_add(off as i64 as u64);
                 r[dst] = mem.load(addr, size_of(opcode)).map_err(at)?;
                 pc += 1;
             }
-            // STX and ST, storing a register or an immediate
+
             0x03 | 0x02 => {
                 let addr = r[dst].wrapping_add(off as i64 as u64);
                 let value = if class == 0x03 {
@@ -327,8 +284,7 @@ pub fn run(code: &[u8], packet: &mut [u8]) -> Result<Outcome, String> {
                 mem.store(addr, size_of(opcode), value).map_err(at)?;
                 pc += 1;
             }
-            // LD: only `lddw`, which takes two slots, the second with the
-            // high half of the constant
+
             0x00 if opcode == 0x18 => {
                 if pc + 1 >= n {
                     return Err(at("`lddw` takes two slots, but it is the last one".into()));
@@ -344,8 +300,6 @@ pub fn run(code: &[u8], packet: &mut [u8]) -> Result<Outcome, String> {
     }
 }
 
-/// the target of a jump by `off` at `pc`, if it is inside the program of
-/// `n` instructions. Offsets count from the next instruction.
 fn jump(pc: usize, off: i16, n: usize) -> Result<usize, String> {
     let target = pc as i64 + 1 + off as i64;
     if target < 0 || target as usize >= n {
@@ -357,7 +311,6 @@ fn jump(pc: usize, off: i16, n: usize) -> Result<usize, String> {
     Ok(target as usize)
 }
 
-/// the name of an XDP verdict, or `unknown`
 pub fn xdp_verdict(value: u64) -> &'static str {
     match value {
         0 => "XDP_ABORTED",
@@ -369,9 +322,6 @@ pub fn xdp_verdict(value: u64) -> &'static str {
     }
 }
 
-/// the value and name of the verdict a program of `kind` returns, given the
-/// XDP verdict `value` of the model code. For TC we map it as the certified
-/// backend does, so an abort is `TC_ACT_OK`, as in the kernel
 pub fn verdict(kind: ProgramKind, value: u64) -> (u64, &'static str) {
     if kind != ProgramKind::Tc {
         return (value, xdp_verdict(value));
@@ -388,15 +338,10 @@ pub fn verdict(kind: ProgramKind, value: u64) -> (u64, &'static str) {
     }
 }
 
-/// the accepted packet format, for error messages
 pub const HEX_FORMAT: &str = "the packet is bytes in hexadecimal, two digits each, as `aabbcc` \
      or `aa bb cc`; spaces, newlines, `:` and `,` may separate the digits, and a word may \
      start with `0x`";
 
-/// parsing a packet in hex: `aa bb cc`, `0xaabb`, with spaces, newlines,
-/// `:` or `,` between bytes. We join the words into one run of digits, so
-/// `a abb` is the two bytes `aa bb`. An error names the first bad
-/// character and its position, counting characters from 1.
 pub fn parse_hex(text: &str) -> Result<Vec<u8>, String> {
     let mut digits = Vec::new();
     let mut chars = text.chars().enumerate().peekable();
@@ -406,7 +351,7 @@ pub fn parse_hex(text: &str) -> Result<Vec<u8>, String> {
             word_start = true;
             continue;
         }
-        // here we skip the `0x` at the start of a word
+
         if word_start && c == '0' && chars.peek().is_some_and(|&(_, x)| x == 'x') {
             chars.next();
             word_start = false;
@@ -437,7 +382,6 @@ pub fn parse_hex(text: &str) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
-    /// encoding one instruction
     fn enc(opcode: u8, dst: u8, src: u8, off: i16, imm: i32) -> Vec<u8> {
         let mut v = vec![opcode, dst | (src << 4)];
         v.extend(off.to_le_bytes());
@@ -447,7 +391,6 @@ mod tests {
 
     #[test]
     fn reads_the_packet_through_the_context() {
-        // r2 = *(u64 *)(r1 + 0); r0 = *(u8 *)(r2 + 1); exit
         let code = [
             enc(0x79, 2, 1, 0, 0),
             enc(0x71, 0, 2, 1, 0),
@@ -458,7 +401,6 @@ mod tests {
         assert_eq!(run(&code, &mut packet).unwrap().value, 42);
     }
 
-    // a read at offset 5 of a packet of two bytes
     #[test]
     fn rejects_reads_past_the_packet() {
         let code = [
@@ -470,8 +412,6 @@ mod tests {
         assert!(run(&code, &mut [1, 2]).is_err());
     }
 
-    // the model code returns XDP verdicts: an abort (0) is `TC_ACT_OK` and a
-    // drop (1) is `TC_ACT_SHOT` for TC
     #[test]
     fn names_verdicts_by_kind() {
         assert_eq!(verdict(ProgramKind::Xdp, 1), (1, "XDP_DROP"));
@@ -491,7 +431,6 @@ mod tests {
         assert_eq!(parse_hex("").unwrap(), Vec::<u8>::new());
     }
 
-    // the error names the bad character and its position, from 1
     #[test]
     fn locates_bad_hex() {
         assert_eq!(
@@ -502,22 +441,19 @@ mod tests {
             parse_hex("abc").unwrap_err(),
             "3 hexadecimal digits, an odd number: a byte is two digits"
         );
-        // `x` only starts a `0x` prefix at the start of a word
+
         assert!(parse_hex("a0xb").is_err());
     }
 
-    // the verifier rejects stores into the XDP and TC context, so here
-    // both `stx` and `st` into it fault, at any offset
     #[test]
     fn rejects_stores_into_the_context() {
-        // *(u64 *)(r1 + 0) = r1; exit
         let stx = [enc(0x7b, 1, 1, 0, 0), enc(0x95, 0, 0, 0, 0)].concat();
         let err = run(&stx, &mut [1, 2]).unwrap_err();
         assert!(
             err.starts_with("instruction 0: an 8-byte store into the context at offset 0"),
             "{err}"
         );
-        // r0 = 0; *(u32 *)(r1 + 8) = 7; exit
+
         let st = [
             enc(0xb7, 0, 0, 0, 0),
             enc(0x62, 1, 0, 8, 7),
@@ -529,21 +465,19 @@ mod tests {
             err.starts_with("instruction 1: a 4-byte store into the context at offset 8"),
             "{err}"
         );
-        // a store into the stack is fine: *(u64 *)(r10 - 8) = r1; exit
+
         let stack = [enc(0x7b, 10, 1, -8, 0), enc(0x95, 0, 0, 0, 0)].concat();
         assert!(run(&stack, &mut [1, 2]).is_ok());
     }
 
-    // r10 is read-only whatever writes it: an ALU instruction, a load or
-    // `lddw`; reading it (as the base of a stack access) is fine
     #[test]
     fn rejects_writes_to_the_frame_pointer() {
         let fault = "writes r10, the frame pointer, which is read-only";
-        // r10 = 0
+
         let alu = [enc(0xb7, 10, 0, 0, 0), enc(0x95, 0, 0, 0, 0)].concat();
-        // r10 = *(u64 *)(r1 + 0)
+
         let ldx = [enc(0x79, 10, 1, 0, 0), enc(0x95, 0, 0, 0, 0)].concat();
-        // r10 = 0x1 ll
+
         let lddw = [
             enc(0x18, 10, 0, 0, 1),
             enc(0x00, 0, 0, 0, 0),
@@ -554,7 +488,7 @@ mod tests {
             let err = run(&code, &mut [1, 2]).unwrap_err();
             assert_eq!(err, format!("instruction 0: {fault}"));
         }
-        // r0 = *(u64 *)(r10 - 8) after storing there: reads r10, no fault
+
         let read = [
             enc(0x7b, 10, 1, -8, 0),
             enc(0x79, 0, 10, -8, 0),
@@ -564,7 +498,6 @@ mod tests {
         assert!(run(&read, &mut [1, 2]).is_ok());
     }
 
-    // faults name the instruction and where the access went
     #[test]
     fn describes_faults() {
         let past = [

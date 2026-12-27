@@ -1,14 +1,5 @@
-//! this module links a program for a formal model of eBPF, the one of
-//! the Lean formalization (kept apart from the compiler), and
-//! [`model_input`] gives its input as JSON: the linked code ([`link`]), the
-//! map sizes ([`maps`]), the context ([`context`]) and the prototypes of the
-//! helpers called. [`line_of`] maps a linked instruction back to a source
-//! line.
-//!
-//! The model has no ELF and no relocations, so we give it the program
-//! followed by `.text` (the `bpf_loop` callbacks), and rewrite each
-//! relocated `lddw`: a map gets source 1 and its index in `.maps`, a
-//! callback gets source 4 and the index of its first instruction.
+//! Links a program for a formal model of eBPF and writes the input of the model
+//! as JSON.
 
 use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
 use serde_json::{Value, json};
@@ -16,35 +7,23 @@ use vigil_sema::program::ProgramKind;
 
 use crate::ProgramDesc;
 
-/// the `lddw` source of a map, for the model
 const MAP: u8 = 1;
-/// the `lddw` source of a function, for the model
+
 const FUNC: u8 = 4;
 
-/// the size of the `pt_regs` of x86-64, the context of kprobes
 const PT_REGS: u64 = 168;
-/// a bound on tracepoint records, because the model does not know their
-/// formats
+
 const TRACEPOINT_RECORD: u64 = 4096;
 
-/// a map of the object, as the model sees it. Its position in [`maps`] is
-/// what a linked `lddw` of the map holds.
 pub struct Map {
-    /// the name of the map, also its symbol
     pub name: String,
-    /// the `BPF_MAP_TYPE_*`
+
     pub kind: u32,
     pub key_size: u32,
     pub value_size: u32,
     pub max_entries: u32,
 }
 
-/// the maps of the object, in the order of their offsets in `.maps`
-///
-/// We read them back from the BTF, where they are as libbpf declares them:
-/// a struct whose members point to arrays, and the array lengths are the
-/// values (`int (*max_entries)[1024]`). A map without a type or a
-/// `max_entries` is left out, and an unreadable object gives none.
 pub fn maps(object: &[u8]) -> Vec<Map> {
     use vigil_btf::Type;
     let Ok(file) = object::File::parse(object) else {
@@ -100,9 +79,6 @@ pub fn maps(object: &[u8]) -> Vec<Map> {
         .collect()
 }
 
-/// the code of `program` linked for the model (see the module header).
-/// A relocation that is not on an `lddw`, or that names data other than a
-/// map, is an error, because the model only has maps.
 pub fn link(object: &[u8], program: &ProgramDesc) -> Result<Vec<u8>, String> {
     let maps = maps(object);
     let file = object::File::parse(object).map_err(|e| e.to_string())?;
@@ -148,8 +124,6 @@ pub fn link(object: &[u8], program: &ProgramDesc) -> Result<Vec<u8>, String> {
                 ));
             }
             let (src, imm) = if text_index.is_some() && target.section_index() == text_index {
-                // a callback: a symbol of `.text` plus the addend in the
-                // immediate, which is how a section symbol is relocated
                 let addend = i32::from_le_bytes(code[at + 4..at + 8].try_into().unwrap());
                 let byte = target.address() as i64 + i64::from(addend);
                 (FUNC, ((text_base as i64 + byte) / 8) as u32)
@@ -171,11 +145,6 @@ pub fn link(object: &[u8], program: &ProgramDesc) -> Result<Vec<u8>, String> {
     Ok(code)
 }
 
-/// the context of a program type, as the model reads it
-///
-/// Packet programs must be built with `test_context`, because the model has
-/// the 64-bit packet bounds at offsets 0 and 8, as userspace interpreters
-/// do.
 pub fn context(kind: ProgramKind) -> Value {
     let packet = |ret: Value| {
         json!({
@@ -192,48 +161,39 @@ pub fn context(kind: ProgramKind) -> Value {
     let tracing = |size: u64| json!({"size": size, "writable": false, "fields": [], "ret": null, "packetWritable": false});
     match kind {
         ProgramKind::Xdp | ProgramKind::Test => packet(json!([0, 4])),
-        // TC actions start at -1 (`TC_ACT_UNSPEC`), so there is no unsigned
-        // range to check the result against
+
         ProgramKind::Tc => packet(Value::Null),
         ProgramKind::Kprobe
         | ProgramKind::Kretprobe
         | ProgramKind::Uprobe
         | ProgramKind::Uretprobe => tracing(PT_REGS),
-        // an LSM hook has at most 12 arguments of 64 bits
+
         ProgramKind::Lsm => tracing(96),
         ProgramKind::Tracepoint => tracing(TRACEPOINT_RECORD),
     }
 }
 
-/// the prototypes of the helpers Vigil calls, as Linux declares them, by
-/// helper number. An argument that is not a map, a key or a value is
-/// `anything`, because the model does not check that memory.
 const HELPERS: &[(u32, &[&str], &str)] = &[
-    // `uninitMem:rN`: a stack buffer written by the helper, of the size in
-    // rN. Models that do not have it read `anything`.
-    (4, &["uninitMem:r2", "anything", "anything"], "scalar"), // probe_read
-    (5, &[], "scalar"),                                       // ktime_get_ns
-    // trace_printk: Linux checks the format and its size, not the values
+    (4, &["uninitMem:r2", "anything", "anything"], "scalar"),
+    (5, &[], "scalar"),
     (6, &["anything", "anything"], "scalar"),
-    (8, &[], "scalar"),                            // get_smp_processor_id
-    (14, &[], "scalar"),                           // get_current_pid_tgid
-    (15, &[], "scalar"),                           // get_current_uid_gid
-    (16, &["uninitMem:r2", "anything"], "scalar"), // get_current_comm
-    (35, &[], "scalar"),                           // get_current_task
-    (45, &["uninitMem:r2", "anything", "anything"], "scalar"), // probe_read_str
-    (112, &["uninitMem:r2", "anything", "anything"], "scalar"), // probe_read_user
-    (113, &["uninitMem:r2", "anything", "anything"], "scalar"), // probe_read_kernel
-    (114, &["uninitMem:r2", "anything", "anything"], "scalar"), // probe_read_user_str
-    (115, &["uninitMem:r2", "anything", "anything"], "scalar"), // probe_read_kernel_str
+    (8, &[], "scalar"),
+    (14, &[], "scalar"),
+    (15, &[], "scalar"),
+    (16, &["uninitMem:r2", "anything"], "scalar"),
+    (35, &[], "scalar"),
+    (45, &["uninitMem:r2", "anything", "anything"], "scalar"),
+    (112, &["uninitMem:r2", "anything", "anything"], "scalar"),
+    (113, &["uninitMem:r2", "anything", "anything"], "scalar"),
+    (114, &["uninitMem:r2", "anything", "anything"], "scalar"),
+    (115, &["uninitMem:r2", "anything", "anything"], "scalar"),
     (
         130,
         &["mapPtr", "anything", "anything", "anything"],
         "scalar",
-    ), // ringbuf_output
+    ),
 ];
 
-/// the prototypes, from [`HELPERS`], of the helpers that `code` calls and
-/// the model does not know
 fn helpers(code: &[u8]) -> Vec<Value> {
     let mut called: Vec<u32> = code
         .as_chunks::<8>()
@@ -251,7 +211,6 @@ fn helpers(code: &[u8]) -> Vec<Value> {
         .collect()
 }
 
-/// what the model reads for `program` (see the module header)
 pub fn model_input(object: &[u8], program: &ProgramDesc) -> Result<Value, String> {
     let code = link(object, program)?;
     let hex: String = code.iter().map(|b| format!("{b:02x}")).collect();
@@ -267,10 +226,6 @@ pub fn model_input(object: &[u8], program: &ProgramDesc) -> Result<Value, String
     }))
 }
 
-/// the source file and line of instruction `pc` of the code [`link`] gives
-/// for `program`, from the BTF line info. It is the last record at or
-/// before the instruction, in the program section or, past its end, in
-/// `.text`.
 pub fn line_of(object: &[u8], program: &ProgramDesc, pc: usize) -> Option<(String, u32)> {
     let file = object::File::parse(object).ok()?;
     let section = file.section_by_name(&program.info.section())?;
@@ -299,9 +254,7 @@ pub fn line_of(object: &[u8], program: &ProgramDesc, pc: usize) -> Option<(Strin
         let end = bytes.iter().position(|&b| b == 0)?;
         String::from_utf8(bytes[..end].to_vec()).ok()
     };
-    // the line info: a record size, then for each section its name, the
-    // number of records and the records (byte offset of the instruction,
-    // file, line text, and `line << 10 | column`)
+
     let header = u32_at(ext, 4)? as usize;
     let mut at = header + u32_at(ext, 16)? as usize;
     let end = at + u32_at(ext, 20)? as usize;

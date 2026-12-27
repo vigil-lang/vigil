@@ -1,21 +1,16 @@
-//! this module converts between `file:` URIs and paths. The protocol names
-//! documents by URI; the compiler reads files by path.
+//! Conversion between file URIs and paths.
 
 use std::path::{Path, PathBuf};
 
-/// the path of a `file:` URI, `None` for another scheme (`untitled:`) or a
-/// malformed URI
 pub fn to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    // `file:///home/x` has an empty authority; `file://localhost/home/x`
-    // names this machine
+
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     if !rest.starts_with('/') {
         return None;
     }
     let decoded = decode(rest)?;
     if cfg!(windows) {
-        // `/C:/x` is `C:/x`
         let trimmed = decoded.strip_prefix('/').unwrap_or(&decoded);
         Some(PathBuf::from(trimmed.replace('/', "\\")))
     } else {
@@ -23,7 +18,6 @@ pub fn to_path(uri: &str) -> Option<PathBuf> {
     }
 }
 
-/// the `file:` URI of an absolute path
 pub fn from_path(path: &Path) -> String {
     let text = path.to_string_lossy().replace('\\', "/");
     let mut uri = String::from("file://");
@@ -76,7 +70,7 @@ mod tests {
             to_path("file://localhost/etc/x.vg").as_deref(),
             Some(Path::new("/etc/x.vg"))
         );
-        // VS Code encodes `:` and others that need no encoding
+
         assert_eq!(
             to_path("file:///tmp/a%3Ab.vg").as_deref(),
             Some(Path::new("/tmp/a:b.vg"))

@@ -1,18 +1,13 @@
-//! this module defines the interned types. Interning is structural, so
-//! once inference variables are resolved two types are equal when their
-//! [`TyId`]s are. A `TyId` only means something in the table of one
-//! analysis, so generic instances, which outlive it, use a [`TyKey`]
+//! The interned types of an analysis.
 
 use std::collections::HashMap;
 use std::fmt;
 
 use crate::hir::{EnumId, MapId, Package, StructId};
 
-/// an interned type, an index into a [`Types`] table
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TyId(u32);
 
-/// integer types
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IntTy {
     U8,
@@ -27,7 +22,6 @@ pub enum IntTy {
 }
 
 impl IntTy {
-    /// all integer types, unsigned first
     pub const ALL: [IntTy; 9] = [
         IntTy::U8,
         IntTy::U16,
@@ -40,7 +34,6 @@ impl IntTy {
         IntTy::I64,
     ];
 
-    /// the name of the type in source code
     pub fn name(self) -> &'static str {
         match self {
             IntTy::U8 => "u8",
@@ -55,13 +48,12 @@ impl IntTy {
         }
     }
 
-    /// the width of the type, in bits
     pub fn bits(self) -> u32 {
         match self {
             IntTy::U8 | IntTy::I8 => 8,
             IntTy::U16 | IntTy::I16 => 16,
             IntTy::U32 | IntTy::I32 => 32,
-            // `usize` is as wide as an eBPF register, 64 bits
+
             IntTy::U64 | IntTy::Usize | IntTy::I64 => 64,
         }
     }
@@ -70,8 +62,6 @@ impl IntTy {
         matches!(self, IntTy::I8 | IntTy::I16 | IntTy::I32 | IntTy::I64)
     }
 
-    /// the smallest value of the type. We use `i128` because it holds every
-    /// bound, `u64::MAX` included
     pub fn min(self) -> i128 {
         if self.signed() {
             -(1i128 << (self.bits() - 1))
@@ -80,7 +70,6 @@ impl IntTy {
         }
     }
 
-    /// the largest value of the type
     pub fn max(self) -> i128 {
         if self.signed() {
             (1i128 << (self.bits() - 1)) - 1
@@ -89,16 +78,11 @@ impl IntTy {
         }
     }
 
-    /// checking if a value fits in the type
     pub fn contains(self, value: i128) -> bool {
         (self.min()..=self.max()).contains(&value)
     }
 }
 
-/// a type that does not depend on an interner, used for the type arguments
-/// of generic instances, which are requested by one analysis and checked by
-/// the next. Only generic arguments have a key (see [`Types::key`]), and a
-/// kernel pointer is keyed by the BTF id of its struct
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TyKey {
     Int(IntTy),
@@ -111,45 +95,40 @@ pub enum TyKey {
     Float,
 }
 
-/// the structure of a type
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TyKind {
     Int(IntTy),
     Bool,
-    /// string literals and format strings, only arguments of `print`
+
     Str,
-    /// the return type of a function without one
+
     Unit,
     Struct(StructId),
     Enum(EnumId),
     Option(TyId),
     Array(TyId, u64),
-    /// a reference to a value stored in a map
+
     Ref(TyId),
-    /// the type of the name of a map, used only through its methods
+
     Map(MapId),
-    /// a kernel struct or union, by BTF type id. Only reached through a
-    /// `kptr`
+
     Kernel(u32),
-    /// `kptr[T]`, the address of a kernel struct, read field by field
+
     KPtr(TyId),
-    /// `TracepointContext[T]`, the context of a tracepoint, typed by the
-    /// kernel struct of its event (BTF type id)
+
     TpContext(u32),
-    /// `f64`, only in `comptime` code, which runs in the compiler
+
     Float,
-    /// an inference variable, local to the body being checked
+
     Var(u32),
-    /// the type of an erroneous expression. It is compatible with
-    /// everything, so we report an error once and not at every use
+
     Error,
 }
 
-/// the interner of an analysis, with the common types at hand
 pub struct Types {
     kinds: Vec<TyKind>,
     ids: HashMap<TyKind, TyId>,
-    /// names of kernel types, for messages
+
     kernel_names: HashMap<u32, String>,
     pub unit: TyId,
     pub bool: TyId,
@@ -186,7 +165,6 @@ impl fmt::Debug for Types {
 }
 
 impl Types {
-    /// the id of a type, interning it on first use
     pub fn intern(&mut self, kind: TyKind) -> TyId {
         if let Some(&id) = self.ids.get(&kind) {
             return id;
@@ -197,19 +175,14 @@ impl Types {
         id
     }
 
-    /// recording the name of a kernel type for messages, because
-    /// [`TyKind::Kernel`] only holds the id
     pub fn name_kernel(&mut self, id: u32, name: String) {
         self.kernel_names.insert(id, name);
     }
 
-    /// the id of a type if it is already interned. Unlike
-    /// [`Types::intern`], it needs no `&mut`
     pub fn lookup(&self, kind: &TyKind) -> Option<TyId> {
         self.ids.get(kind).copied()
     }
 
-    /// the kind of an id
     pub fn kind(&self, id: TyId) -> &TyKind {
         &self.kinds[id.0 as usize]
     }
@@ -230,7 +203,6 @@ impl Types {
         self.intern(TyKind::Float)
     }
 
-    /// checking if the type holds an `f64`, at any depth
     pub fn has_float(&self, id: TyId) -> bool {
         match self.kind(id) {
             TyKind::Float => true,
@@ -241,13 +213,10 @@ impl Types {
         }
     }
 
-    /// checking if the type is [`TyKind::Error`]
     pub fn is_error(&self, id: TyId) -> bool {
         matches!(self.kind(id), TyKind::Error)
     }
 
-    /// showing a type in a message. `var` names the unresolved inference
-    /// variables, and the ones it does not name are shown as `_`
     pub fn display(
         &self,
         package: &Package,
@@ -287,9 +256,6 @@ impl Types {
 }
 
 impl Types {
-    /// the key of a type, if it can be a generic argument: an integer,
-    /// `bool`, `f64`, a struct, an enum, an option or array of these, or a
-    /// pointer to a kernel struct
     pub fn key(&self, id: TyId) -> Option<TyKey> {
         Some(match self.kind(id) {
             TyKind::Int(int) => TyKey::Int(*int),
@@ -307,7 +273,6 @@ impl Types {
         })
     }
 
-    /// the type of a key, interned in this table
     pub fn from_key(&mut self, key: &TyKey) -> TyId {
         match key {
             TyKey::Int(int) => self.int(*int),
@@ -331,7 +296,6 @@ impl Types {
     }
 }
 
-/// showing a type key in the name of an instance
 pub fn display_key(package: &Package, key: &TyKey) -> String {
     match key {
         TyKey::Int(int) => int.name().to_string(),

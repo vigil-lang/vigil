@@ -1,16 +1,9 @@
-//! this module implements the canonical printer of the AST (four-space
-//! indentation, spaces around binary operators). The formatter uses it to
-//! check its output (see [`crate::fmt`]). Comments and blank lines are not
-//! in the AST, so they are not printed. Parentheses are printed only where
-//! the source has them, and a missing part is printed as `<?>`.
+//! The canonical printer of the AST.
 
 use crate::ast::*;
 
-/// what a missing part prints as. It doesn't parse, so a printed broken tree
-/// is never taken for a correct program
 const MISSING: &str = "<?>";
 
-/// the canonical text of a file
 pub fn pretty(file: &SourceFile) -> String {
     let mut p = Printer::default();
     let mut previous: Option<Group> = None;
@@ -27,8 +20,6 @@ pub fn pretty(file: &SourceFile) -> String {
     p.out
 }
 
-/// groups of items, for blank lines. A blank line goes between items of
-/// different groups and between two definitions
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Group {
     Import,
@@ -50,16 +41,14 @@ impl Group {
     }
 }
 
-/// the text printed so far and the indentation depth
 #[derive(Default)]
 struct Printer {
     out: String,
-    /// levels of indentation, four spaces each
+
     indent: usize,
 }
 
 impl Printer {
-    /// writing a line at the current indentation
     fn line(&mut self, text: &str) {
         for _ in 0..self.indent {
             self.out.push_str("    ");
@@ -72,14 +61,11 @@ impl Printer {
         self.out.push('\n');
     }
 
-    /// running `f` one level deeper
     fn indented(&mut self, f: impl FnOnce(&mut Self)) {
         self.indent += 1;
         f(self);
         self.indent -= 1;
     }
-
-    // items
 
     fn item(&mut self, item: &Item) {
         match item {
@@ -107,7 +93,6 @@ impl Printer {
         }
     }
 
-    /// writing each decorator on its own line
     fn decorators(&mut self, decorators: impl Iterator<Item = Decorator>) {
         for d in decorators {
             let path = d.path().map(|p| p.to_string());
@@ -153,7 +138,6 @@ impl Printer {
             generic_params(def.generic_params())
         ));
         self.indented(|p| {
-            // blank lines around methods, not between fields or variants
             let mut previous_was_method = false;
             for (i, member) in def.members().enumerate() {
                 let is_method = matches!(member, Member::FnDef(_));
@@ -192,10 +176,6 @@ impl Printer {
         ));
     }
 
-    // statements
-
-    /// writing an indented block, always on its own lines (even for
-    /// `if n == 3: break`). An empty or missing body is `<?>`
     fn body(&mut self, block: Option<Block>) {
         self.indented(|p| match block {
             Some(block) => {
@@ -217,8 +197,7 @@ impl Printer {
             Stmt::ExprStmt(s) => self.line(&opt_expr(s.expr())),
             Stmt::AssignStmt(s) => {
                 let ty = s.ty().map(|t| format!(": {}", ty(&t))).unwrap_or_default();
-                // `x: u32` alone has no value, but without an annotation a
-                // missing value is an error and we show it
+
                 let value = match (s.value(), s.ty().is_some()) {
                     (Some(v), _) => format!(" = {}", expr(&v)),
                     (None, true) => String::new(),
@@ -289,7 +268,6 @@ impl Printer {
     }
 }
 
-/// an import on one line, without the parentheses of a `from` import
 fn import(i: &Import) -> String {
     let path = i.path().map(|p| p.to_string());
     let path = path.as_deref().unwrap_or(MISSING);
@@ -313,12 +291,10 @@ fn import(i: &Import) -> String {
     format!("from {path} import {}", names.join(", "))
 }
 
-/// a name, or `<?>`
 fn name(name: Option<Name>) -> String {
     name.map(|n| n.text()).unwrap_or_else(|| MISSING.into())
 }
 
-/// `[T, N: u32]`, or nothing if there is no list
 fn generic_params(list: Option<GenericParamList>) -> String {
     let Some(list) = list else {
         return String::new();
@@ -344,7 +320,6 @@ fn param(p: &Param) -> String {
     out
 }
 
-/// `(a, name=b)`, no spaces around the `=` of a keyword argument
 fn args(list: &ArgList) -> String {
     let args: Vec<_> = list
         .args()
@@ -359,7 +334,6 @@ fn args(list: &ArgList) -> String {
     format!("({})", args.join(", "))
 }
 
-/// a type
 fn ty(t: &Type) -> String {
     match t {
         Type::PathType(t) => {
@@ -392,7 +366,6 @@ fn opt_type(t: Option<Type>) -> String {
     t.map(|t| ty(&t)).unwrap_or_else(|| MISSING.into())
 }
 
-/// an expression, on one line
 fn expr(e: &Expr) -> String {
     match e {
         Expr::Literal(l) => l
@@ -415,7 +388,7 @@ fn expr(e: &Expr) -> String {
         Expr::PrefixExpr(p) => {
             let op = p.op().map(|t| t.text().to_string());
             let op = op.as_deref().unwrap_or(MISSING);
-            // `not` is a word and needs a space, `-` and `~` don't
+
             let space = if op == "not" { " " } else { "" };
             format!("{op}{space}{}", opt_expr(p.operand()))
         }
@@ -428,7 +401,7 @@ fn expr(e: &Expr) -> String {
                 opt_expr(b.rhs())
             )
         }
-        // the parser always gives a call an argument list, `()` is a fallback
+
         Expr::CallExpr(c) => format!(
             "{}{}",
             opt_expr(c.callee()),
@@ -455,7 +428,6 @@ fn opt_expr(e: Option<Expr>) -> String {
     e.map(|e| expr(&e)).unwrap_or_else(|| MISSING.into())
 }
 
-/// a pattern
 fn pattern(p: &Pattern) -> String {
     match p {
         Pattern::WildcardPat(_) => "_".into(),

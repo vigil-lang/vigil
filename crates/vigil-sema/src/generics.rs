@@ -1,9 +1,4 @@
-//! this module implements generic items by monomorphization, and checks the
-//! protocols of structs and enums. A generic item is a template, and each use
-//! (`Vec[u8, 4]`) is an instance, a copy with its parameters bound.
-//!
-//! The package cannot grow while a [`Db`] borrows it, so a missing instance
-//! is only requested here, and `analyze_with` adds it and checks again.
+//! Generic items by monomorphization, and the protocols of structs and enums.
 
 use std::collections::HashMap;
 
@@ -14,23 +9,15 @@ use crate::hir::*;
 use crate::resolve::Def;
 use crate::ty::{TyId, TyKind, display_key};
 
-/// the value of a generic parameter while checking an instance
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnvArg {
-    /// a type argument
     Type(TyId),
-    /// a constant argument, with the type of its parameter (its bound, or
-    /// `i64`)
+
     Const(i128, TyId),
 }
 
-/// a bound against runaway instantiation, as `S[N]` containing `S[N + 1]`.
-/// `analyze_with` stops when the package has more than four times this many
-/// structs and functions.
 pub const MAX_INSTANCES: usize = 512;
 
-/// the error for a use of a generic item with the wrong number of generic
-/// arguments, pointing also at the item
 pub(crate) fn generic_count_error(
     item: &Ident,
     expected: usize,
@@ -47,7 +34,6 @@ pub(crate) fn generic_count_error(
     .with_secondary(item.span, format!("`{}` declared here", item.text))
 }
 
-/// the instances already in a package, by generic item and arguments
 pub(crate) fn instance_table(package: &Package) -> HashMap<(Item, Vec<InstanceArg>), Item> {
     let mut table = HashMap::new();
     for (id, data) in package.structs.iter() {
@@ -61,8 +47,6 @@ pub(crate) fn instance_table(package: &Package) -> HashMap<(Item, Vec<InstanceAr
         }
     }
     for (id, data) in package.fns.iter() {
-        // a method is instantiated with its type, so only the instances of
-        // generic functions are looked up by arguments
         if let Some(instance) = &data.instance
             && matches!(instance.generic, Item::Fn(g) if !package.fns[g].generic_params.is_empty())
         {
@@ -73,20 +57,16 @@ pub(crate) fn instance_table(package: &Package) -> HashMap<(Item, Vec<InstanceAr
 }
 
 impl Db<'_> {
-    /// whether a struct is a generic template, not an instance
     pub fn is_template_struct(&self, s: StructId) -> bool {
         let data = &self.package.structs[s];
         !data.generic_params.is_empty() && data.instance.is_none()
     }
 
-    /// whether an enum is a generic template, not an instance
     pub fn is_template_enum(&self, e: EnumId) -> bool {
         let data = &self.package.enums[e];
         !data.generic_params.is_empty() && data.instance.is_none()
     }
 
-    /// whether a function is a template: generic, or a method of a generic
-    /// struct or enum. An instance is never a template.
     pub fn is_template_fn(&self, f: FnId) -> bool {
         let data = &self.package.fns[f];
         if data.instance.is_some() {
@@ -97,8 +77,6 @@ impl Db<'_> {
             || matches!(data.owner, Some(Owner::Enum(e)) if self.is_template_enum(e))
     }
 
-    /// the generic parameters of the item of an instance. For a method, its
-    /// own and then those of its struct or enum
     fn generic_params_of(&self, item: Item) -> Vec<GenericParam> {
         let package = self.package;
         match item {
@@ -119,8 +97,6 @@ impl Db<'_> {
         }
     }
 
-    /// binding the generic parameters of an instance while we check it.
-    /// `None` (not an instance) binds nothing
     pub fn enter(&mut self, instance: Option<&Instance>) {
         self.env.clear();
         let Some(instance) = instance else {
@@ -153,8 +129,6 @@ impl Db<'_> {
         self.env = env;
     }
 
-    /// the value bound to a generic parameter, if any. The latest binding of a
-    /// name wins
     pub fn env_lookup(&self, name: &str) -> Option<EnvArg> {
         self.env
             .iter()
@@ -163,7 +137,6 @@ impl Db<'_> {
             .map(|&(_, a)| a)
     }
 
-    /// whether a generic parameter is a constant (bounded by an integer type)
     pub(crate) fn is_const_param(&mut self, module: ModuleId, param: &GenericParam) -> bool {
         let Some(bound) = &param.bound else {
             return false;
@@ -175,7 +148,6 @@ impl Db<'_> {
         matches!(self.types.kind(ty), TyKind::Int(_))
     }
 
-    /// the protocol a type reference names, if any
     pub fn protocol_of(&self, module: ModuleId, ty: &TypeRef) -> Option<ProtocolId> {
         let TypeRef::Path { path, .. } = ty else {
             return None;
@@ -189,8 +161,6 @@ impl Db<'_> {
         }
     }
 
-    /// the instance of a generic item for some arguments, if it exists.
-    /// Otherwise we request it, once, and return `None`.
     pub fn instantiate(&mut self, generic: Item, args: Vec<InstanceArg>) -> Option<Item> {
         if let Some(&item) = self.instances.get(&(generic, args.clone())) {
             return Some(item);
@@ -201,9 +171,6 @@ impl Db<'_> {
         None
     }
 
-    /// checking the lowered arguments of an instance of `generic` against its
-    /// parameters: number, kind, range of constants and protocol bounds.
-    /// `None` means an error, already reported.
     pub fn check_generic_args(
         &mut self,
         generic: Item,
@@ -254,8 +221,6 @@ impl Db<'_> {
                     if let Some(bound) = &param.bound
                         && let Some(protocol) = self.protocol_of(module, bound)
                     {
-                        // the arguments of the protocol may name earlier
-                        // parameters, as in `M: Model[T]`
                         let bound_args = match bound {
                             TypeRef::Path { args, .. } if !args.is_empty() => {
                                 let earlier: Vec<_> = params[..index]
@@ -329,8 +294,6 @@ impl Db<'_> {
         Some(instance_args)
     }
 
-    /// lowering the generic arguments written in a type position, as in
-    /// `Vec[u8, N]`, with their spans
     pub fn type_generic_args(
         &mut self,
         module: ModuleId,
@@ -348,8 +311,7 @@ impl Db<'_> {
                         Some(Value::Int(v)) => GenericArgValue::Const(v),
                         _ => GenericArgValue::Error,
                     },
-                    // a name, which may be a type or a constant: the parser
-                    // cannot tell
+
                     TypeArgRef::Type(ty @ TypeRef::Path { path, args, .. }) => {
                         let constant = args.is_empty() && self.names_constant(module, path);
                         if constant {
@@ -376,7 +338,6 @@ impl Db<'_> {
             .collect()
     }
 
-    /// whether a path names a constant item or a constant generic parameter
     pub fn names_constant(&self, module: ModuleId, path: &PathRef) -> bool {
         if let [segment] = path.segments.as_slice()
             && let Some(arg) = self.env_lookup(&segment.text)
@@ -389,8 +350,6 @@ impl Db<'_> {
         )
     }
 
-    /// lowering generic arguments written in `module`, with `params` bound to
-    /// `bound`. The previous environment is restored afterwards.
     fn lower_with(
         &mut self,
         module: ModuleId,
@@ -424,7 +383,6 @@ impl Db<'_> {
         lowered
     }
 
-    /// the declaration of a nominal type (the template's, for an instance)
     fn declaration(&self, ty: TyId) -> Option<Declaration<'_>> {
         let package = self.package;
         Some(match self.types.kind(ty) {
@@ -466,9 +424,6 @@ impl Db<'_> {
         })
     }
 
-    /// whether a struct or enum lists a protocol with the given arguments.
-    /// Empty `args` match any arguments, and the error type implements
-    /// everything.
     pub fn implements(&mut self, ty: TyId, protocol: ProtocolId, args: &[GenericArgValue]) -> bool {
         if matches!(self.types.kind(ty), TyKind::Error) {
             return true;
@@ -504,14 +459,9 @@ impl Db<'_> {
         })
     }
 
-    /// checking that structs and enums define the methods of their protocols
-    /// with the right types. Templates are left out, their instances are
-    /// checked.
     pub(crate) fn check_protocols(&mut self) {
         let package = self.package;
-        // the method types of a non-generic protocol are lowered once, so an
-        // unknown type is reported once. Those of a generic protocol are
-        // lowered for each use.
+
         let mut signatures: HashMap<ProtocolId, Vec<MethodTypes>> = HashMap::new();
         for (protocol, data) in package.protocols.iter() {
             if data.generic_params.is_empty() {
@@ -618,8 +568,6 @@ impl Db<'_> {
         }
     }
 
-    /// the method types of a protocol with its parameters bound to `args`. A
-    /// constant argument is an `i64`, an erroneous one the error type.
     fn protocol_signature(
         &mut self,
         protocol: ProtocolId,
@@ -656,8 +604,6 @@ impl Db<'_> {
     }
 }
 
-/// a struct or enum as declared, for [`Db::implements`] and
-/// [`Db::check_protocols`]
 struct Declaration<'p> {
     module: ModuleId,
     generic_params: &'p [GenericParam],
@@ -666,8 +612,6 @@ struct Declaration<'p> {
     instance: Option<&'p Instance>,
 }
 
-/// whether two lowered generic arguments are the same. An error matches
-/// anything, because it is already reported.
 fn same_arg(a: GenericArgValue, b: GenericArgValue) -> bool {
     match (a, b) {
         (GenericArgValue::Type(x), GenericArgValue::Type(y)) => x == y,
@@ -678,8 +622,6 @@ fn same_arg(a: GenericArgValue, b: GenericArgValue) -> bool {
 }
 
 impl Db<'_> {
-    /// how method `f` differs from the types a protocol requires, as a
-    /// message. A parameter without a type in the protocol accepts any type.
     fn signature_mismatch(
         &mut self,
         f: FnId,
@@ -714,22 +656,17 @@ impl Db<'_> {
     }
 }
 
-/// the parameter types and return type of a protocol method (`None` for any
-/// type)
 type MethodTypes = (Vec<Option<TyId>>, Option<TyId>);
 
-/// a lowered generic argument
 #[derive(Clone, Copy, Debug)]
 pub enum GenericArgValue {
-    /// a type
     Type(TyId),
-    /// the value of a constant
+
     Const(i128),
-    /// an argument that could not be lowered, already reported
+
     Error,
 }
 
-/// the arguments of an instance as written in its name: `u8, 4`
 fn render_args(package: &Package, args: &[InstanceArg]) -> String {
     let rendered: Vec<_> = args
         .iter()
@@ -741,9 +678,6 @@ fn render_args(package: &Package, args: &[InstanceArg]) -> String {
     rendered.join(", ")
 }
 
-/// adding the instance of `generic` for `args` to the package, with its
-/// methods. The copy is named after its arguments (`Vec[u8, 4]`) and its
-/// [`Instance`] keeps the environment
 pub(crate) fn create_instance(package: &mut Package, generic: Item, args: Vec<InstanceArg>) {
     match generic {
         Item::Struct(s) => {
@@ -765,9 +699,7 @@ pub(crate) fn create_instance(package: &mut Package, generic: Item, args: Vec<In
             for method in methods {
                 let mut f = package.fns[method].clone();
                 let mut method_env = env.clone();
-                // the method's own generic parameters shadow those of the
-                // struct and stay unbound: generic methods of generic types
-                // are not supported
+
                 method_env
                     .retain(|(name, _)| !f.generic_params.iter().any(|p| p.name.text == *name));
                 f.owner = Some(Owner::Struct(id));

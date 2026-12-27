@@ -1,38 +1,30 @@
-//! this module implements a small eBPF disassembler, used by
-//! `--emit asm`, the statistics of programs, and tests that check
-//! instruction patterns. The listing is in the style of the verifier log.
+//! A small eBPF disassembler, for --emit asm, program statistics and tests.
 
 use std::fmt::Write;
 
-/// a decoded instruction. An `lddw` takes two slots and is one instruction
-/// with the 64-bit immediate of both.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Insn {
     pub opcode: u8,
-    /// destination register
+
     pub dst: u8,
-    /// source register
+
     pub src: u8,
     pub offset: i16,
-    /// the immediate, sign-extended; all 64 bits for an `lddw`
+
     pub imm: i64,
-    /// the slot of the instruction, in 8-byte units
+
     pub slot: usize,
 }
 
 impl Insn {
-    /// the class of the instruction, its three low bits
     pub fn class(&self) -> u8 {
         self.opcode & 0x07
     }
 
-    /// checking if this is an `lddw`, the load of a 64-bit immediate
     pub fn is_lddw(&self) -> bool {
         self.opcode == 0x18
     }
 
-    /// the (negative) offset at which the instruction accesses the stack
-    /// through `r10`, if it does
     pub fn stack_offset(&self) -> Option<i16> {
         let memory = matches!(self.class(), 0x01..=0x03);
         let base = if self.class() == 0x01 {
@@ -44,8 +36,6 @@ impl Insn {
     }
 }
 
-/// decoding the instructions of a program section. Trailing bytes short of
-/// a slot are ignored.
 pub fn decode(code: &[u8]) -> Vec<Insn> {
     let mut insns = Vec::new();
     let mut slot = 0;
@@ -70,7 +60,6 @@ pub fn decode(code: &[u8]) -> Vec<Insn> {
     insns
 }
 
-/// the text of the operation of an arithmetic instruction
 fn alu_op(op: u8) -> &'static str {
     match op >> 4 {
         0x0 => "+=",
@@ -91,7 +80,6 @@ fn alu_op(op: u8) -> &'static str {
     }
 }
 
-/// the text of the comparison of a conditional jump
 fn jmp_op(op: u8) -> &'static str {
     match op >> 4 {
         0x1 => "==",
@@ -109,7 +97,6 @@ fn jmp_op(op: u8) -> &'static str {
     }
 }
 
-/// the type of the memory a load or store accesses
 fn size(opcode: u8) -> &'static str {
     match opcode & 0x18 {
         0x00 => "u32",
@@ -119,7 +106,6 @@ fn size(opcode: u8) -> &'static str {
     }
 }
 
-/// an instruction in the verifier style: `r1 = *(u32 *)(r1 +4)`
 pub fn render(insn: &Insn) -> String {
     let (d, s, off, imm) = (insn.dst, insn.src, insn.offset, insn.imm);
     let source = |register: bool| {
@@ -182,7 +168,6 @@ pub fn render(insn: &Insn) -> String {
     }
 }
 
-/// the listing of a program: one instruction per line, after its slot
 pub fn listing(code: &[u8]) -> String {
     let mut out = String::new();
     for insn in decode(code) {
@@ -191,18 +176,13 @@ pub fn listing(code: &[u8]) -> String {
     out
 }
 
-/// size and stack use of a program
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stats {
-    /// instructions, an `lddw` counting as two, as for the verifier limit
     pub insns: usize,
-    /// bytes of stack below `r10` used by the program
+
     pub stack: usize,
 }
 
-/// size and stack use of the code of a program. The stack is the deepest
-/// access through `r10` itself, so an access through a copy of `r10` is not
-/// seen.
 pub fn stats(code: &[u8]) -> Stats {
     let insns = decode(code);
     let stack = insns
@@ -223,12 +203,9 @@ mod tests {
 
     #[test]
     fn renders_common_instructions() {
-        // r1 = *(u32 *)(r1 + 4); if r2 > r1 goto +3; call 1; exit
         let code = [
-            0x61, 0x11, 0x04, 0x00, 0, 0, 0, 0, //
-            0x2d, 0x12, 0x03, 0x00, 0, 0, 0, 0, //
-            0x85, 0x00, 0x00, 0x00, 1, 0, 0, 0, //
-            0x95, 0x00, 0x00, 0x00, 0, 0, 0, 0,
+            0x61, 0x11, 0x04, 0x00, 0, 0, 0, 0, 0x2d, 0x12, 0x03, 0x00, 0, 0, 0, 0, 0x85, 0x00,
+            0x00, 0x00, 1, 0, 0, 0, 0x95, 0x00, 0x00, 0x00, 0, 0, 0, 0,
         ];
         assert_eq!(
             listing(&code),
@@ -238,7 +215,6 @@ mod tests {
 
     #[test]
     fn measures_stack_use() {
-        // *(u64 *)(r10 - 16) = r1; exit
         let code = [
             0x7b, 0x1a, 0xf0, 0xff, 0, 0, 0, 0, 0x95, 0, 0, 0, 0, 0, 0, 0,
         ];

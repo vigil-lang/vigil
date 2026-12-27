@@ -1,13 +1,5 @@
-//! the semantic analysis of Vigil: lowering to the HIR, name resolution and
+//! The semantic analysis of Vigil: lowering to the HIR, name resolution and
 //! type checking.
-//!
-//! The entry points are [`analyze`] and [`analyze_with`], which give an
-//! [`Analysis`] of a package and its diagnostics, and [`evaluate`], which runs
-//! a function in the interpreter of comptime code.
-//!
-//! Each file is lowered to the HIR ([`hir`]), then the signatures are resolved
-//! ([`db`]) and each body is checked ([`infer`]). The checks that need every
-//! body at once come last.
 
 pub mod comptime;
 pub mod db;
@@ -43,23 +35,14 @@ use crate::program::{ContextKind, ProgramInfo};
 use crate::resolve::Scopes;
 use crate::ty::{TyId, TyKind, Types};
 
-/// a source file to analyze, with its module path (`["net", "parse"]` for
-/// `src/net/parse.vg`)
 pub struct ModuleInput {
     pub file: FileId,
     pub path: Vec<String>,
     pub tree: ast::SourceFile,
-    /// whether the module belongs to the standard library (the built-in one
-    /// or a `std` dependency), which gives it the privileges of `@helper`
-    /// and `@context`. Another module whose path starts with `std` is an
-    /// error, it would mix with the standard library
+
     pub std: bool,
 }
 
-/// the result of analysing a package, with everything the later phases need
-///
-/// The tables are keyed by HIR ids. An entry is missing for an item that was
-/// skipped, like a generic template or a function whose body was never needed.
 #[derive(Debug)]
 pub struct Analysis {
     pub package: Package,
@@ -73,27 +56,20 @@ pub struct Analysis {
     pub helpers: ArenaMap<FnId, u32>,
     pub programs: ArenaMap<FnId, ProgramInfo>,
     pub maps: ArenaMap<MapId, MapInfo>,
-    /// the kernel's types, when the program imports some
+
     pub btf: Option<Arc<Btf>>,
     pub consts: ArenaMap<ConstId, (TyId, Option<ConstValue>)>,
-    /// the values of the constants computed by comptime functions
+
     pub comptime_consts: ArenaMap<ConstId, CValue>,
-    /// what the `comptime:` blocks of each function compute, see [`BlockValues`]
+
     pub comptime_blocks: ArenaMap<FnId, BlockValues>,
-    /// the `stage()` statements that split each program, in order
+
     pub stages: ArenaMap<FnId, Vec<StmtId>>,
     pub bodies: ArenaMap<FnId, InferenceResult>,
-    /// the functions that use `run`, `set_time`, or `count` and `last` of
-    /// events, directly or not. They are tests, and nothing compiles them
+
     pub runs_programs: HashSet<FnId>,
 }
 
-/// running a function in the interpreter of comptime code. It returns the
-/// result and the final value of the first parameter (the `self` of a `@mut`
-/// method).
-///
-/// The interpreter has the semantics of the compiled code. An index out of
-/// bounds is an error, and so is a helper, a map or the packet.
 pub fn evaluate(an: &Analysis, f: FnId, args: Vec<CValue>) -> Result<(CValue, CValue), String> {
     let mut interp = Interp::new(
         &an.package,
@@ -106,17 +82,12 @@ pub fn evaluate(an: &Analysis, f: FnId, args: Vec<CValue>) -> Result<(CValue, CV
     interp.call_keeping_self(f, args).map_err(|e| e.message)
 }
 
-/// what the target kernels allow. The default suits a lone file: Linux 6.1,
-/// no kernel types and the host's architecture
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// the oldest target kernel, which decides the map kinds and helpers we
-    /// may use
     pub kernel: vigil_target::KernelVersion,
-    /// the kernel's types, for `from kernel import ...`
+
     pub btf: Option<Arc<Btf>>,
-    /// the architecture of the target kernels. It says in which registers a
-    /// probed function gets its arguments
+
     pub arch: vigil_target::Arch,
 }
 
@@ -130,11 +101,6 @@ impl Default for Options {
     }
 }
 
-/// a module of the user whose path starts with `std`. Its items would join
-/// the namespace of the standard library, or silently replace a module of
-/// it, so we reject the name. It gets no privilege of the standard library
-/// either way. The error points at the start of the file, because the name
-/// comes from the path of the file and not from its text
 fn std_name_clash(input: &ModuleInput) -> Diagnostic {
     let name = input.path.join(".");
     let help = if input.path.len() == 1 {
@@ -151,13 +117,10 @@ fn std_name_clash(input: &ModuleInput) -> Diagnostic {
     .with_help(help)
 }
 
-/// the analysis of a package, for the default [`Options`]
 pub fn analyze(inputs: &[ModuleInput]) -> (Analysis, Diagnostics) {
     analyze_with(inputs, Options::default())
 }
 
-/// the analysis of a package for the given target, with the diagnostics
-/// sorted by location
 pub fn analyze_with(inputs: &[ModuleInput], options: Options) -> (Analysis, Diagnostics) {
     let mut diags = Diagnostics::new();
     let mut package = Package::default();
@@ -176,11 +139,6 @@ pub fn analyze_with(inputs: &[ModuleInput], options: Options) -> (Analysis, Diag
         lower::lower_module(&mut package, module, input.file, &input.tree, &mut diags);
     }
 
-    // here we add the instances of generic items in waves. Each check asks
-    // for the instances it uses, until none is missing. The diagnostics of
-    // these checks are dropped, the final check below repeats them. The
-    // limit on the number of items stops an instance that requires another
-    // without end (`S[N]` containing `S[N + 1]`).
     let generic = package
         .structs
         .iter()
@@ -213,7 +171,6 @@ pub fn analyze_with(inputs: &[ModuleInput], options: Options) -> (Analysis, Diag
     let mut db = Db::new(&package, options, diags);
     let (bodies, consts) = check_package(&mut db, &package);
     if let Some(&(item, _)) = db.requests.first() {
-        // a request left after the last round is one of the items that grow
         let name = resolve::item_name(&package, item);
         db.diags.push(
             Diagnostic::error(format!("too many instances of `{}`", name.text))
@@ -261,8 +218,7 @@ pub fn analyze_with(inputs: &[ModuleInput], options: Options) -> (Analysis, Diag
         ..
     } = db;
     diags.sort_by_location();
-    // every instance of a template repeats the template's errors at the
-    // same place
+
     diags.dedup();
     let analysis = Analysis {
         package,
@@ -287,21 +243,12 @@ pub fn analyze_with(inputs: &[ModuleInput], options: Options) -> (Analysis, Diag
     (analysis, diags)
 }
 
-/// the maximum number of stages of a program on `kernel`: one more than the
-/// tail calls the kernel follows (`MAX_TAIL_CALL_CNT`, 32 before 5.17 and 33
-/// after), because each stage after the first is reached by one
 fn max_stages(kernel: vigil_target::KernelVersion) -> usize {
     let tail_calls =
         vigil_target::Profile::new(vec![kernel], true).map_or(32, |p| p.limits().max_tail_calls);
     tail_calls as usize + 1
 }
 
-/// collecting the `stage()` statements that split each program
-///
-/// A `stage()` must be at the top of a program's body, not in a loop or a
-/// branch, and there are at most [`max_stages`] stages. A variable holding a
-/// pointer cannot cross a stage, because the next stage is another program.
-/// All of these errors are reported here, as is a `stage()` outside a program.
 fn collect_stages(
     db: &mut Db,
     bodies: &ArenaMap<FnId, InferenceResult>,
@@ -369,8 +316,7 @@ fn collect_stages(
                     )),
             );
         }
-        // the statements of each stage. A local used on both sides of a
-        // boundary is live across it. Parameters are left out.
+
         let mut segments: Vec<Vec<StmtId>> = vec![Vec::new()];
         for &stmt in &body.root {
             if is_stage(stmt) {
@@ -414,10 +360,6 @@ fn collect_stages(
     stages
 }
 
-/// reporting the program arrays whose programs have different types: the
-/// kernel refuses a tail call between them. The users of an array are the
-/// programs that jump through it, known by the context they pass, then the
-/// programs placed in it. The first one decides the type.
 fn check_tail_kinds(db: &mut Db, bodies: &ArenaMap<FnId, InferenceResult>) {
     use crate::hir::Expr;
     use crate::program::ContextKind;
@@ -478,7 +420,6 @@ fn check_tail_kinds(db: &mut Db, bodies: &ArenaMap<FnId, InferenceResult>) {
     }
 }
 
-/// whether a value of the type holds a pointer, directly or in a field
 fn holds_pointer(db: &Db, ty: TyId) -> bool {
     match db.types.kind(ty) {
         TyKind::Ref(_) | TyKind::KPtr(_) | TyKind::TpContext(_) => true,
@@ -494,13 +435,8 @@ fn holds_pointer(db: &Db, ty: TyId) -> bool {
     }
 }
 
-/// the values that the `comptime:` blocks of a function give to its
-/// variables. For each block, the value after it of every variable of the
-/// blocks so far
 pub type BlockValues = Vec<(StmtId, Vec<(LocalId, CValue)>)>;
 
-/// running the `comptime:` blocks of the run-time functions. A block the
-/// interpreter cannot run is an error
 fn evaluate_comptime_blocks(
     db: &mut Db,
     bodies: &ArenaMap<FnId, InferenceResult>,
@@ -509,7 +445,7 @@ fn evaluate_comptime_blocks(
 ) -> ArenaMap<FnId, BlockValues> {
     let package = db.package;
     let mut values = ArenaMap::default();
-    // after a type error we run no block, because it could fail again
+
     if db.diags.has_errors() {
         return values;
     }
@@ -530,8 +466,6 @@ fn evaluate_comptime_blocks(
                 values.insert(f, result);
             }
             Err((stmt, error)) => {
-                // the error is placed at the expression of the block that
-                // fails, or calls what fails
                 let span = match error.places.last() {
                     Some(&(g, span)) if g == f => span,
                     _ => package.fns[f].spans.stmts[stmt],
@@ -547,12 +481,6 @@ fn evaluate_comptime_blocks(
     values
 }
 
-/// computing the constants initialized by calls of comptime functions, plus
-/// the constant arrays already computed while checking
-///
-/// A function may read other such constants, so we retry the calls in rounds
-/// until a round computes nothing new. Only the errors of the last round are
-/// reported. After a type error anywhere in the package no call is run.
 fn evaluate_comptime(
     db: &mut Db,
     bodies: &ArenaMap<FnId, InferenceResult>,
@@ -584,13 +512,13 @@ fn evaluate_comptime(
             db.diags.push(diagnostic);
             continue;
         }
-        // the arguments as written, for their spans
+
         let arg_spans: Vec<Option<Span>> = match &data.value {
             hir::ConstExpr::Call(_, written, _) => written.iter().map(|a| a.span()).collect(),
             _ => Vec::new(),
         };
         let arg_span = |i: usize| arg_spans.get(i).copied().flatten().unwrap_or(span);
-        // parameters left out take their default values
+
         let required = sig.defaults.iter().take_while(|d| d.is_none()).count();
         if args.len() > sig.params.len() {
             db.diags.push(
@@ -656,7 +584,7 @@ fn evaluate_comptime(
                 converted.push(match *default {
                     Some(db::ConstValue::Int(v)) => CValue::Int(v),
                     Some(db::ConstValue::Bool(b)) => CValue::Bool(b),
-                    // a missing required parameter, already reported above
+
                     None => break,
                 });
             }
@@ -665,8 +593,7 @@ fn evaluate_comptime(
             }
         }
     }
-    // after a type error we run no comptime function, as for the blocks,
-    // because it would fail again on the same mistake
+
     if db.diags.has_errors() {
         return values;
     }
@@ -693,8 +620,7 @@ fn evaluate_comptime(
             break;
         }
     }
-    // a constant that needs a constant that failed is not reported, the
-    // first error says it all. Constants that need each other are.
+
     let missing: HashMap<ConstId, Option<ConstId>> =
         errors.iter().map(|(c, e)| (*c, e.missing)).collect();
     let mut reported = Vec::new();
@@ -709,7 +635,7 @@ fn evaluate_comptime(
             next = missing.get(&d).copied().flatten();
         }
         let cycle = next.is_some();
-        // a cycle is reported once, at its first constant
+
         if error.missing.is_some() && (!cycle || reported.iter().any(|d| chain.contains(d))) {
             continue;
         }
@@ -737,10 +663,6 @@ fn evaluate_comptime(
     values
 }
 
-/// adding to the diagnostic of a failed evaluation where it fails: a label
-/// at the failing expression and one at each call that leads to it, with a
-/// note naming the functions. `outer` is the function of the primary span,
-/// whose place is not labelled again.
 fn eval_details(
     package: &Package,
     mut diagnostic: Diagnostic,
@@ -776,20 +698,13 @@ fn eval_details(
     diagnostic
 }
 
-/// the types and values of the constants of a package
 type Consts = ArenaMap<ConstId, (TyId, Option<ConstValue>)>;
 
-/// the maximum number of rounds of instantiation of generic items
 const MAX_WAVES: usize = 16;
 
-/// checking every item of a package that is not a generic template. It
-/// returns the checked bodies and the constants
 fn check_package(db: &mut Db, package: &Package) -> (ArenaMap<FnId, InferenceResult>, Consts) {
     db.collect_signatures();
-    // the methods of an instance are checked only when something calls
-    // them, because a method may make no sense for some type arguments. We
-    // use a work list, so a method reached from a checked body is checked
-    // in turn.
+
     let lazy = |db: &Db, f: FnId| {
         let data = &package.fns[f];
         data.instance.is_some() && data.generic_params.is_empty() && data.owner.is_some()
@@ -823,8 +738,6 @@ fn check_package(db: &mut Db, package: &Package) -> (ArenaMap<FnId, InferenceRes
     (bodies, consts)
 }
 
-/// the functions a body calls (by name, as a method or through an operator),
-/// sorted and without repetition
 pub fn callees(body: &InferenceResult) -> Vec<FnId> {
     let mut callees: Vec<FnId> = body
         .res
@@ -840,7 +753,6 @@ pub fn callees(body: &InferenceResult) -> Vec<FnId> {
     callees
 }
 
-/// what makes an expression impure, if anything, as a phrase for a message
 fn impure_expr(
     body: &hir::Body,
     res: &InferenceResult,
@@ -868,9 +780,6 @@ fn impure_expr(
     })
 }
 
-/// reporting the calls of helpers newer than the oldest target kernel, as
-/// the map declarations of `RingBuf` are. The helpers the code generator
-/// calls itself are chosen by profile there, so they are not seen here
 fn check_helper_kernels(
     package: &Package,
     bodies: &ArenaMap<FnId, InferenceResult>,
@@ -907,18 +816,12 @@ fn check_helper_kernels(
     }
 }
 
-/// reporting the contracts and loop invariants that are not pure
-///
-/// A contract only reads its operands and calls pure functions. Recursion is
-/// reported elsewhere, so the calls form a DAG and we remember the purity of
-/// each function.
 fn check_contract_purity(
     package: &Package,
     bodies: &ArenaMap<FnId, InferenceResult>,
     helpers: &ArenaMap<FnId, u32>,
     diags: &mut vigil_diagnostics::Diagnostics,
 ) {
-    /// the first impure operation of a function, or of what it calls
     fn impurity(
         f: FnId,
         package: &Package,
@@ -929,8 +832,7 @@ fn check_contract_purity(
         if let Some(known) = memo.get(&f) {
             return known.clone();
         }
-        // pure until shown otherwise, which ends a cycle. Cycles are
-        // reported by `check_recursion`.
+
         memo.insert(f, None);
         let data = &package.fns[f];
         let found = if helpers.get(f).is_some() {
@@ -983,8 +885,7 @@ fn check_contract_purity(
                         _ => None,
                     },
                 };
-                // the instances of a generic function share its contracts,
-                // so we report each place once
+
                 if let Some((label, inner)) = problem
                     && reported.insert(span)
                 {
@@ -999,8 +900,7 @@ fn check_contract_purity(
                         diag = diag.with_secondary(at, format!("{what} here"));
                     }
                     diags.push(diag);
-                    // one error per contract, the outermost cause, because an
-                    // expression comes before its subexpressions
+
                     break;
                 }
             }
@@ -1008,9 +908,6 @@ fn check_contract_purity(
     }
 }
 
-/// the functions that use `run`, `set_time`, or `count` and `last` of events,
-/// directly or not. A use reached from a program is an error, because these
-/// are for tests only.
 fn check_test_only(
     package: &Package,
     bodies: &ArenaMap<FnId, InferenceResult>,
@@ -1025,7 +922,7 @@ fn check_test_only(
         if let Some(&known) = memo.get(&f) {
             return known;
         }
-        // recursion is reported elsewhere, a cycle counts as not using them
+
         memo.insert(f, false);
         let found = bodies.get(f).is_some_and(|body| {
             !body.test_calls.is_empty() || callees(body).into_iter().any(|g| uses(g, bodies, memo))
@@ -1040,8 +937,7 @@ fn check_test_only(
             found.insert(f);
         }
     }
-    // the functions reached from a program (not a test), each with the first
-    // program that reaches it
+
     let mut reached: HashMap<FnId, FnId> = HashMap::new();
     for (p, info) in programs.iter() {
         if info.kind == program::ProgramKind::Test || !found.contains(&p) {
@@ -1080,8 +976,6 @@ fn check_test_only(
     found
 }
 
-/// reporting the recursive functions, with their cycle of calls. The
-/// verifier rejects recursion and every call is inlined
 fn check_recursion(
     package: &Package,
     bodies: &ArenaMap<FnId, InferenceResult>,
@@ -1110,8 +1004,7 @@ fn check_recursion(
                     .map(|&g| format!("`{}`", package.fns[g].name.text))
                     .collect();
                 let name = &package.fns[f].name;
-                // here the note depends on the function, because the
-                // verifier never sees a `comptime def`
+
                 let note = if package.fns[f].is_comptime {
                     "recursion is not allowed in Vigil, compile-time functions included; \
                      use a bounded loop instead"

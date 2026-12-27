@@ -1,15 +1,4 @@
-//! this module resolves the libraries of a project: finding the
-//! directories of `[dependencies]`, fetching the git ones and loading their
-//! modules, under the dependency name (`parse` of `netx` is `netx.parse`).
-//!
-//! A library with a `vigil.toml` has its sources in `src/` and its own
-//! dependencies. Without one, every `.vg` file under it is a module. All
-//! dependency names share one namespace, so two different libraries with
-//! the same name are an error. Only the project may choose `std`.
-//!
-//! The commits of git dependencies are kept in `vigil.lock`, so builds are
-//! the same and work offline, until the entry changes or `vigil update`.
-//! Checkouts go in a shared cache, see [`cache_root`].
+//! The libraries of a project: path and git dependencies, and vigil.lock.
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -21,44 +10,32 @@ use vigil_target::{Dependency, GitRef, MANIFEST_NAME, Source};
 
 use crate::project::{self, SOURCE_DIR, SOURCE_EXTENSION};
 
-/// the file with the commits of the git dependencies, next to the manifest
 pub const LOCK_NAME: &str = "vigil.lock";
 
-/// a module: its file and its module path
 pub type Module = (FileId, Vec<String>);
 
-/// the loaded libraries of a project
 #[derive(Debug, Default)]
 pub struct Libraries {
-    /// the standard library, when a dependency replaces the built-in one
     pub std: Option<Vec<Module>>,
-    /// the modules of the other libraries
+
     pub modules: Vec<Module>,
-    /// each library, sorted by name, for `vigil check -v` and `vigil update`
+
     pub resolved: Vec<Resolved>,
 }
 
-/// a resolved library
 #[derive(Debug)]
 pub struct Resolved {
     pub name: String,
-    /// the directory as written, or the repository and the commit
+
     pub origin: String,
 }
 
-/// what a dependency is, to compare two declarations of a name
 #[derive(Clone, PartialEq, Eq)]
 enum Identity {
     Path(PathBuf),
     Git { url: String, commit: String },
 }
 
-/// the main function of the module: resolving the `dependencies` of the
-/// project at `root`. `None` after an error, which is in `diags`
-///
-/// A dependency may not have the name of one of `project_modules`. With
-/// `update`, git dependencies are resolved again instead of read from
-/// `vigil.lock`.
 pub fn resolve(
     root: &Path,
     dependencies: &[Dependency],
@@ -184,8 +161,6 @@ pub fn resolve(
         });
     }
 
-    // a project module with the name of a library would share its
-    // namespace, and the analysis would silently mix them up
     let project_names: BTreeSet<&str> = project_modules
         .iter()
         .filter_map(|(_, path)| path.first().map(String::as_str))
@@ -223,9 +198,6 @@ fn unavailable(dep: &Dependency, url: &str, err: String) -> Diagnostic {
         )
 }
 
-/// loading every `.vg` file under `dir`, under the dependency name. A
-/// library without sources is an error here, otherwise only its imports
-/// would fail.
 fn load_library(
     dep: &Dependency,
     dir: &Path,
@@ -251,7 +223,7 @@ fn load_library(
         );
         return None;
     }
-    // sorting so that two runs give the same file ids
+
     paths.sort();
     let mut modules = Vec::with_capacity(paths.len());
     for path in &paths {
@@ -269,9 +241,6 @@ fn load_library(
     Some(modules)
 }
 
-// vigil.lock
-// -------------------------
-
 #[derive(Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct LockFile {
@@ -280,12 +249,11 @@ struct LockFile {
     git: Vec<LockEntry>,
 }
 
-/// the commit a git dependency resolved to
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(deny_unknown_fields)]
 struct LockEntry {
     url: String,
-    /// the reference as in the manifest ([`GitRef::spec`])
+
     reference: String,
     commit: String,
 }
@@ -294,11 +262,6 @@ const LOCK_VERSION: u32 = 1;
 const LOCK_HEADER: &str = "# The commits of the git dependencies, written by `vigil`; \
                            `vigil update` resolves them again.\n";
 
-/// reading the entries of `vigil.lock`, none if there is no file. An
-/// invalid file is only a warning and is taken as empty, so everything is
-/// resolved again. An entry whose commit is not a full hash (a hand-edited
-/// lock) is dropped with the same warning, so only its dependency is
-/// resolved again.
 fn read_lock(path: &Path, diags: &mut Diagnostics) -> Vec<LockEntry> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -330,15 +293,10 @@ fn read_lock(path: &Path, diags: &mut Diagnostics) -> Vec<LockEntry> {
     }
 }
 
-/// whether `commit` is a full commit hash, 40 hexadecimal digits, as git
-/// gives and as `vigil.toml` requires of `rev`
 fn is_commit(commit: &str) -> bool {
     commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit())
 }
 
-/// writing `vigil.lock` with the entries of this resolution, if they
-/// changed. Unused entries are dropped. We do not create a lock file without
-/// git dependencies, but an existing one is emptied.
 fn write_lock(path: &Path, old: &[LockEntry], mut new: Vec<LockEntry>, diags: &mut Diagnostics) {
     new.sort();
     new.dedup();
@@ -364,17 +322,10 @@ fn write_lock(path: &Path, old: &[LockEntry], mut new: Vec<LockEntry>, diags: &m
     }
 }
 
-// git
-// -------------------------
-
-/// the cache of git checkouts: `$VIGIL_HOME`, or `vigil` in
-/// `$XDG_CACHE_HOME`, or on Windows `vigil` in `%LOCALAPPDATA%`, or
-/// `~/.cache/vigil`
 pub fn cache_root() -> Result<PathBuf, String> {
     cache_root_in(|name| std::env::var_os(name), cfg!(windows))
 }
 
-/// [`cache_root`] for the environment `var` (empty values count as unset)
 fn cache_root_in(
     var: impl Fn(&str) -> Option<std::ffi::OsString>,
     windows: bool,
@@ -386,8 +337,7 @@ fn cache_root_in(
     if let Some(cache) = var("XDG_CACHE_HOME") {
         return Ok(PathBuf::from(cache).join("vigil"));
     }
-    // Windows has no `HOME` by default, and `%LOCALAPPDATA%` is where its
-    // programs keep caches
+
     if windows && let Some(local) = var("LOCALAPPDATA") {
         return Ok(PathBuf::from(local).join("vigil"));
     }
@@ -399,9 +349,6 @@ fn cache_root_in(
 mod git {
     use super::*;
 
-    /// running `git args` in `dir`, giving its output. We tell git never to
-    /// prompt, so a private or missing repository is an error and not a wait
-    /// for a password. Stored credentials still work.
     fn run(args: &[&str], dir: Option<&Path>) -> Result<String, String> {
         let mut command = Command::new("git");
         if let Some(dir) = dir {
@@ -426,15 +373,12 @@ mod git {
         }
     }
 
-    /// asking the remote for the commit of `reference`. A `rev` is already
-    /// a commit.
     pub(super) fn resolve(url: &str, reference: &GitRef) -> Result<String, String> {
         let (patterns, what) = match reference {
             GitRef::Rev(rev) => return Ok(rev.clone()),
             GitRef::DefaultBranch => (vec!["HEAD".to_string()], "no default branch".to_string()),
             GitRef::Branch(b) => (vec![format!("refs/heads/{b}")], format!("no branch `{b}`")),
-            // an annotated tag is an object, and `^{}` is its commit, which
-            // is what we check out
+
             GitRef::Tag(t) => (
                 vec![format!("refs/tags/{t}"), format!("refs/tags/{t}^{{}}")],
                 format!("no tag `{t}`"),
@@ -452,11 +396,6 @@ mod git {
             .ok_or(what)
     }
 
-    /// the cache directory of `commit` of `url`, fetching it if needed
-    ///
-    /// We check out in a temporary directory and rename it, so a directory
-    /// in the cache is always complete. An interrupted fetch only leaves the
-    /// temporary one, which the next fetch replaces.
     pub(super) fn checkout(url: &str, commit: &str) -> Result<PathBuf, String> {
         let repo =
             super::cache_root()?
@@ -471,8 +410,7 @@ mod git {
         std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
         let fetched = (|| {
             run(&["init", "-q"], Some(&tmp))?;
-            // fetching only the commit is enough (GitHub allows it). Other
-            // servers are asked for every branch and tag
+
             if run(&["fetch", "-q", "--depth", "1", url, commit], Some(&tmp)).is_err() {
                 run(
                     &[
@@ -497,7 +435,6 @@ mod git {
         }
         let _ = std::fs::remove_dir_all(tmp.join(".git"));
         if std::fs::rename(&tmp, &dir).is_err() {
-            // another `vigil` put the same commit here meanwhile
             let _ = std::fs::remove_dir_all(&tmp);
             if !dir.is_dir() {
                 return Err(format!("could not create `{}`", dir.display()));
@@ -506,8 +443,6 @@ mod git {
         Ok(dir)
     }
 
-    /// the last segment of a URL without `.git`, a readable part of its
-    /// cache directory name
     fn slug(url: &str) -> String {
         let last = url
             .trim_end_matches('/')
@@ -528,8 +463,6 @@ mod git {
         if name.is_empty() { "repo".into() } else { name }
     }
 
-    /// FNV-1a. We do not use the std hasher because it may change between
-    /// versions, and the cache names must not
     fn fnv1a(text: &str) -> u64 {
         text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
             (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -542,7 +475,6 @@ mod tests {
     use super::*;
     use vigil_target::parse_manifest;
 
-    /// a fresh directory for one test
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("vigil-deps-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -555,7 +487,6 @@ mod tests {
         std::fs::write(path, text).unwrap();
     }
 
-    /// resolving the project at `root`, with the diagnostics as text
     fn resolve_at(root: &Path, update: bool) -> (Option<Libraries>, String) {
         let mut sources = SourceMap::new();
         let mut diags = Diagnostics::new();
@@ -594,8 +525,7 @@ mod tests {
             "def g() -> u32:\n    return 1\n",
         );
         write(&dir.join("flat/ops.vg"), "def h() -> u32:\n    return 1\n");
-        // a library with a manifest, sources in `src/`, the same `flat` as
-        // the project, and a `std` that is ignored
+
         write(
             &dir.join("geo/vigil.toml"),
             "[package]\nname = \"geo\"\n\n[dependencies]\nflat = { path = \"../flat\" }\n\
@@ -654,8 +584,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// a hand-edited lock with a short commit is ignored with a warning,
-    /// and never sliced
     #[test]
     fn ignores_invalid_lock_entries() {
         let dir = scratch("badlock");
@@ -676,7 +604,6 @@ mod tests {
         assert_eq!(diags.warning_count(), 1);
         assert!(!diags.has_errors());
 
-        // a valid lock gives no warning
         write(
             &dir.join(LOCK_NAME),
             &format!(
@@ -735,8 +662,6 @@ mod tests {
         assert!(root(&[], true).is_err());
     }
 
-    /// the commit of a tag is locked, so moving the tag changes nothing
-    /// until an update
     #[test]
     fn locks_git_dependencies() {
         if Command::new("git").arg("--version").output().is_err() {
@@ -744,7 +669,7 @@ mod tests {
             return;
         }
         let dir = scratch("git");
-        // the only test that reads `VIGIL_HOME`, so no other thread races it
+
         unsafe { std::env::set_var("VIGIL_HOME", dir.join("cache")) };
         let repo = dir.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -754,7 +679,7 @@ mod tests {
         git(&repo, &["commit", "-qm", "one"]);
         git(&repo, &["tag", "v1"]);
         let first = git(&repo, &["rev-parse", "HEAD"]);
-        // `file:///C:/...` on Windows, `file:///tmp/...` elsewhere
+
         let url = format!(
             "file:///{}",
             repo.display()
@@ -796,7 +721,6 @@ mod tests {
             lock()
         );
 
-        // a hand-edited short commit is resolved again, not sliced
         let edited = lock().replace(&second, &second[..7]);
         write(&app.join(LOCK_NAME), &edited);
         let (libraries, out) = resolve_at(&app, false);

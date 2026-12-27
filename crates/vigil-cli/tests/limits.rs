@@ -1,13 +1,10 @@
-//! `vigil build` reports the kernel limits at the program: length, stack,
-//! frames of calls, and what clang cannot compile or takes too long on.
-//! The tests that need clang skip when there is none.
+//! Tests that vigil build reports the kernel limits at the program.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use vigil_codegen_llvm::clang::Clang;
 
-/// a fresh directory for one test
 fn scratch(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("vigil-limits-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -15,7 +12,6 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// building `source` as a lone file, with these environment variables
 fn build(name: &str, source: &str, env: &[(&str, &Path)]) -> (Output, String) {
     let dir = scratch(name);
     let file = dir.join(format!("{name}.vg"));
@@ -47,7 +43,6 @@ fn has_clang() -> bool {
     }
 }
 
-/// an XDP program whose body is `body`, indented by four spaces
 fn xdp(body: &str) -> String {
     let body: String = body.lines().map(|l| format!("    {l}\n")).collect();
     format!(
@@ -60,8 +55,7 @@ fn the_stack_shown_is_the_one_checked() {
     if !has_clang() {
         return;
     }
-    // the program touches less than 32 bytes of stack, but the verifier
-    // rounds a frame up to 32
+
     let (out, text) = build(
         "shown",
         &xdp("x = ctx.parse[Byte](0)?.value\nif x > 1:\n    return XdpAction.DROP"),
@@ -83,8 +77,7 @@ fn nested_callbacks_exceed_the_frames() {
     if !has_clang() {
         return;
     }
-    // eight nested long loops are eight `bpf_loop` callbacks below the
-    // program: nine frames
+
     let mut body = String::from("total: u32 = 0\n");
     for depth in 0..8 {
         let _ = std::fmt::Write::write_fmt(
@@ -127,7 +120,7 @@ fn a_local_larger_than_scratch_never_reaches_clang() {
     if !has_clang() {
         return;
     }
-    // clang took minutes on this local before
+
     let body = "seen = [u8(0)] * 40000\nfirst = ctx.parse[Byte](0)?.value\nseen[first] = 1\nif seen[3] > 0:\n    return XdpAction.DROP";
     let started = std::time::Instant::now();
     let (out, text) = build("huge", &xdp(body), &[]);

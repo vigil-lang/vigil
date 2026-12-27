@@ -1,16 +1,9 @@
-//! this module prints Core as Vigil source, an XDP program named `core`
-//! where local `x` is `vx`. Literals carry their type (`u8(250)`) and every
-//! operation is parenthesized, so we don't rely on inference or precedence.
-//!
-//! Printing is not the inverse of exporting: locals are declared at the top
-//! and a `for` declares its own variable. [`as_printed`] gives the program
-//! that the printed source means, to compare with its export.
+//! Prints Core as Vigil source.
 
 use std::fmt::Write;
 
 use crate::{BinOp, Expr, Program, Stmt, Ty, UnOp};
 
-/// collecting the loop variables, which are not declared at the top
 fn loop_variables(s: &Stmt, out: &mut Vec<usize>) {
     match s {
         Stmt::Loop { x, body, .. } => {
@@ -29,11 +22,6 @@ fn loop_variables(s: &Stmt, out: &mut Vec<usize>) {
     }
 }
 
-/// the program that the source of [`print`](print()) means
-///
-/// the locals set to zero, then the body of `p`, then
-/// `return XdpAction.PASS`. Locals are numbered as Vigil does it: the ones
-/// at the top first, then one for each `for`, in source order.
 pub fn as_printed(p: &Program) -> Program {
     let mut loops = Vec::new();
     loop_variables(&p.body, &mut loops);
@@ -88,13 +76,11 @@ pub fn as_printed(p: &Program) -> Program {
     }
 }
 
-/// the renumbering of locals done by [`as_printed`]
 struct Renumber<'a> {
-    /// the types of the locals of the original program
     old: &'a [Ty],
-    /// the types of the locals of the new program, one more for each loop
+
     locals: &'a mut Vec<Ty>,
-    /// the new number of each old local, in the current scope
+
     names: std::collections::HashMap<usize, usize>,
 }
 
@@ -129,9 +115,6 @@ impl Renumber<'_> {
                 els: Box::new(self.stmt(els)),
             },
             Stmt::Loop { x, t, count, body } => {
-                // a new local for the variable of this `for`. We restore the
-                // old number after the body, for a later loop over the same
-                // Core local
                 let n = self.locals.len();
                 self.locals.push(self.old[*x].clone());
                 let saved = self.names.insert(*x, n);
@@ -177,7 +160,6 @@ impl Renumber<'_> {
     }
 }
 
-/// the statements of nested sequences, in order
 fn flatten(s: &Stmt, out: &mut Vec<Stmt>) {
     match s {
         Stmt::Seq { a, b } => {
@@ -189,7 +171,6 @@ fn flatten(s: &Stmt, out: &mut Vec<Stmt>) {
     }
 }
 
-/// the Vigil source of a Core program
 pub fn print(p: &Program) -> String {
     let mut out = String::from(
         "from std.net import XdpContext, XdpAction, Byte\n\n@xdp\ndef core(ctx: XdpContext) -> XdpAction:\n",
@@ -213,12 +194,10 @@ pub fn print(p: &Program) -> String {
     out
 }
 
-/// indentation for nesting `depth`
 fn indent(depth: usize) -> String {
     "    ".repeat(depth)
 }
 
-/// printing a statement at a depth
 fn stmt(s: &Stmt, depth: usize, out: &mut String) {
     let pad = indent(depth);
     let _ = match s {
@@ -254,8 +233,6 @@ fn stmt(s: &Stmt, depth: usize, out: &mut String) {
     };
 }
 
-/// printing the body of an `if`, `else` or `for`. We write `pass` when it
-/// is empty, because a block can't be empty
 fn block(s: &Stmt, depth: usize, out: &mut String) {
     let before = out.len();
     stmt(s, depth, out);
@@ -264,7 +241,6 @@ fn block(s: &Stmt, depth: usize, out: &mut String) {
     }
 }
 
-/// the source of an expression, with every operation parenthesized
 pub fn expr(e: &Expr) -> String {
     match e {
         Expr::Lit { t, value } => format!("{}({value})", t.name()),

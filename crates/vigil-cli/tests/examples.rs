@@ -1,7 +1,5 @@
-//! every example of `compiler/examples` checks, and builds to an object
-//! when there is a clang that can (`VIGIL_CLANG` or `clang`, 15 or newer).
-//! The examples that import kernel types need the kernel's BTF, so they are
-//! skipped on a machine without it (macOS, Windows, some containers)
+//! Tests that every program of examples/ checks, and builds when clang is
+//! available.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,7 +31,6 @@ fn examples() -> Vec<PathBuf> {
     paths
 }
 
-/// does the example import from `kernel`?
 fn imports_kernel(path: &Path) -> bool {
     std::fs::read_to_string(path)
         .unwrap()
@@ -41,7 +38,6 @@ fn imports_kernel(path: &Path) -> bool {
         .any(|line| line.trim_start().starts_with("from kernel import"))
 }
 
-/// running `vigil args`, giving the failure as text
 fn vigil(args: &[&std::ffi::OsStr]) -> Result<(), String> {
     let out = Command::new(env!("CARGO_BIN_EXE_vigil"))
         .args(["--color", "never"])
@@ -58,8 +54,6 @@ fn vigil(args: &[&std::ffi::OsStr]) -> Result<(), String> {
         ))
     }
 }
-
-/// running every example before failing, so one report lists them all
 
 fn assert_all(what: &str, run: impl Fn(&Path) -> Result<(), String>) {
     let failures: Vec<String> = examples()

@@ -1,10 +1,5 @@
-//! this crate defines the kernel targets of a project: the kernels it
-//! supports, their features and verifier limits, and the `vigil.toml`
-//! manifest that declares them.
-//!
-//! [`parse_manifest`] reads a [`Manifest`]. The later phases ask its
-//! [`Profile`] ([`Profile::supports`], [`Profile::limits`]) what they may
-//! generate.
+//! The kernel targets of a project: versions, features, verifier limits and the
+//! manifest.
 
 mod arch;
 pub mod manifest;

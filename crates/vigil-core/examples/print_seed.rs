@@ -1,12 +1,4 @@
-//! printing the program generated from a fuzzing seed, as Vigil source or
-//! as Core JSON with `--json`:
-//!
-//! ```text
-//! cargo run -p vigil-core --example print_seed SEED [--json]
-//! ```
-//!
-//! we mix the seed with a constant, so seed 0 is not the state 0 (xorshift
-//! gives only zeros there)
+//! Prints the program generated from a fuzzing seed, as Vigil or as Core JSON.
 
 fn main() {
     let seed: u64 = std::env::args()

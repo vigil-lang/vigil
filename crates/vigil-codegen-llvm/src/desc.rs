@@ -1,84 +1,71 @@
-//! this module defines descriptions of the memory layout of types, exported
-//! with the object so that userspace can read and write maps and ring
-//! buffers. The code generator makes them, because it knows where fields
-//! lie. Values are little-endian, except the integer fields of
-//! `@network_order` structs.
+//! Descriptions of the memory layout of types, exported for userspace.
 
 use vigil_sema::maps::MapKind;
 
-/// the memory layout of a type, as far as userspace needs it. Offsets are
-/// in bytes from the start of the value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeDesc {
-    /// an integer, or a kernel pointer stored as its address
     Int {
-        /// size in bytes
         bytes: u32,
         signed: bool,
-        /// stored big-endian, for the fields of `@network_order` structs
+
         big_endian: bool,
     },
-    /// a `bool`: one byte, 0 for `False`
+
     Bool,
-    /// a `fixed[I, F]`: an `i32` holding the value times 2^F
-    Fixed { int_bits: u32, frac_bits: u32 },
+
+    Fixed {
+        int_bits: u32,
+        frac_bits: u32,
+    },
     Struct {
         name: String,
-        /// name, offset and type of each field
+
         fields: Vec<(String, u64, TypeDesc)>,
     },
-    /// a `u32` variant index at offset 0, then the fields of the variant
+
     Enum {
         name: String,
-        /// the name of each variant, in index order, with the offset and
-        /// type of each of its fields
+
         variants: Vec<(String, Vec<(u64, TypeDesc)>)>,
     },
-    /// a `bool` at offset 0, then the value at `offset`
-    Option { inner: Box<TypeDesc>, offset: u64 },
-    /// `len` elements, `stride` bytes apart
+
+    Option {
+        inner: Box<TypeDesc>,
+        offset: u64,
+    },
+
     Array {
         element: Box<TypeDesc>,
         len: u64,
         stride: u64,
     },
-    /// the unit, or any type without a description: decodes as `()` and
-    /// encodes as nothing
+
     Unit,
 }
 
-/// a map or ring buffer of the object
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MapDesc {
-    /// the name of the map, also its symbol in the object
     pub name: String,
     pub kind: MapKind,
     pub key: TypeDesc,
     pub value: TypeDesc,
-    /// size of a key, 0 for a ring buffer
+
     pub key_size: u64,
-    /// size of a value. For a ring buffer, the size of an event, although
-    /// the map declares none.
+
     pub value_size: u64,
     pub max_entries: u32,
 }
 
-/// the `len` bytes at `offset`, or `None` when they are not all there
 fn read(bytes: &[u8], offset: u64, len: u32) -> Option<&[u8]> {
     let start = usize::try_from(offset).ok()?;
     bytes.get(start..start + len as usize)
 }
 
 impl TypeDesc {
-    /// the value at the start of `bytes`, written as in Vigil source:
-    /// `Event(pid=42, comm="bash")`, `Shape.Circle(5)`, `Some(7)`.
-    /// Missing bytes at the end read as `?`, so a short buffer still shows
-    /// what it has.
     pub fn decode(&self, bytes: &[u8]) -> String {
         self.decode_at(bytes, 0)
     }
 
-    /// the value at offset `at` of `bytes`
     fn decode_at(&self, bytes: &[u8], at: u64) -> String {
         match self {
             TypeDesc::Int {
@@ -111,9 +98,7 @@ impl TypeDesc {
                 Some(raw) => {
                     let raw = i32::from_le_bytes(raw.try_into().unwrap());
                     let value = f64::from(raw) / f64::from(1u32 << frac_bits);
-                    // enough digits to tell the values of the type apart,
-                    // without trailing zeros but always with a fractional
-                    // part, so it does not read as an integer
+
                     let digits =
                         (f64::from(*frac_bits) * std::f64::consts::LOG10_2).ceil() as usize;
                     let text = format!("{value:.digits$}");
@@ -159,9 +144,6 @@ impl TypeDesc {
                 len,
                 stride,
             } => {
-                // byte arrays with text (process names, paths) read better
-                // as strings. It is text when it is printable ASCII up to
-                // the first zero and zeros after.
                 if matches!(
                     **element,
                     TypeDesc::Int {
@@ -190,32 +172,18 @@ impl TypeDesc {
     }
 }
 
-/// the bytes built by [`TypeDesc::encode`], and what was lost building them
 #[derive(Debug, Default)]
 pub struct Encoding {
-    /// the value, padded with zeros to the size asked for
     pub bytes: Vec<u8>,
-    /// numbers stored in fixed point
+
     pub quantized: usize,
-    /// values that did not fit their type, saturated (fixed point)
+
     pub saturated: usize,
-    /// the largest quantization error, `|value - stored|`
+
     pub max_error: f64,
 }
 
 impl TypeDesc {
-    /// the bytes of the value given by `json`, in a buffer of `size` bytes
-    ///
-    /// - a struct is an object with its fields, or just the field for a
-    ///   struct of one field (like `Vector`)
-    /// - an array is an array of the same length
-    /// - a `fixed` is a number, quantized and saturated to fit (counted in
-    ///   the [`Encoding`])
-    /// - an option is `null` or its value
-    /// - an enum is the variant name, or `{"Variant": [fields]}`
-    ///
-    /// An error names the path to the part that does not fit, like
-    /// `value.weights.items`.
     pub fn encode(&self, json: &serde_json::Value, size: u64) -> Result<Encoding, String> {
         let mut out = Encoding {
             bytes: vec![0; size as usize],
@@ -225,8 +193,6 @@ impl TypeDesc {
         Ok(out)
     }
 
-    /// writing the value given by `json` at offset `at` of `out`; `path` is
-    /// where it is, for errors
     fn encode_at(
         &self,
         json: &serde_json::Value,
@@ -310,7 +276,7 @@ impl TypeDesc {
                     }
                     Ok(())
                 }
-                // a struct of one field, given as the field
+
                 _ if fields.len() == 1 => {
                     let (name, offset, ty) = &fields[0];
                     ty.encode_at(json, at + offset, out, &format!("{path}.{name}"))
@@ -476,7 +442,7 @@ mod tests {
             int_bits: 8,
             frac_bits: 8,
         };
-        // `Vector[q8_8, 3]`: a struct of one field, given as the field
+
         let vector = TypeDesc::Struct {
             name: "Vector".into(),
             fields: vec![(
@@ -510,14 +476,14 @@ mod tests {
         let raw = |i: usize| i32::from_le_bytes(encoded.bytes[i..i + 4].try_into().unwrap());
         assert_eq!((raw(0), raw(4), raw(8), raw(12)), (128, -320, 32767, 1));
         assert_eq!(&encoded.bytes[16..18], &[7, 0]);
-        // 200 does not fit in q8_8, whose largest value is a little under 128
+
         assert_eq!(encoded.saturated, 1);
         assert!(encoded.max_error > 72.0);
         assert_eq!(
             desc.decode(&encoded.bytes),
             "Layer(weights=Vector(items=[0.5, -1.25, 127.996]), bias=0.004, label=7)"
         );
-        // the lengths of arrays and widths of integers are checked
+
         let short = serde_json::json!({"weights": [0.5], "bias": 0, "label": 1});
         assert_eq!(
             desc.encode(&short, 20).unwrap_err(),

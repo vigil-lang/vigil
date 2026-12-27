@@ -1,9 +1,5 @@
-//! this module embeds the standard library in the compiler. The `std.<name>`
-//! modules live in `std/`, next to `compiler/`, and are included with
-//! `include_str!`, so we need no search path to find them
+//! The standard library, embedded in the compiler.
 
-/// an entry of [`MODULES`]: the module path, the name shown in
-/// diagnostics (`<std>/` and the file) and the text of the file
 macro_rules! module {
     ($path:literal, $file:literal) => {
         (
@@ -14,8 +10,6 @@ macro_rules! module {
     };
 }
 
-/// the modules of the standard library: path (`std.bpf`), name for
-/// diagnostics and source
 pub const MODULES: &[(&str, &str, &str)] = &[
     module!("std.bpf", "bpf.vg"),
     module!("std.debug", "debug.vg"),
