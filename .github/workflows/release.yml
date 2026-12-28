@@ -33,19 +33,24 @@ jobs:
       # one target that fails does not cancel the others: their logs show
       # whether the failure is the target's or the code's
       fail-fast: false
+      # `targets` is a comma-separated list: one job may build several
       matrix:
         include:
-          - { target: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
-          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { name: linux-x86_64, targets: x86_64-unknown-linux-musl, os: ubuntu-24.04 }
+          - { name: linux-aarch64, targets: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
           # the versioned macOS images are retired one after the other, so
-          # the two macOS targets use the current one. GitHub has no Intel
-          # runners any more: the x86_64 binary is cross-compiled on Apple
-          # silicon, whose toolchain targets both
-          - { target: x86_64-apple-darwin, os: macos-latest }
-          - { target: aarch64-apple-darwin, os: macos-latest }
-          - { target: x86_64-pc-windows-msvc, os: windows-latest }
-          - { target: aarch64-pc-windows-msvc, os: windows-11-arm }
+          # macOS uses the current one. GitHub has no Intel runners any
+          # more: the x86_64 binary is cross-compiled on Apple silicon,
+          # whose toolchain targets both. The two targets share one job
+          # because macOS runners are scarce: a job may wait in the queue
+          # until GitHub gives up on it
+          - { name: macos, targets: "aarch64-apple-darwin,x86_64-apple-darwin", os: macos-latest }
+          - { name: windows-x86_64, targets: x86_64-pc-windows-msvc, os: windows-latest }
+          - { name: windows-aarch64, targets: aarch64-pc-windows-msvc, os: windows-11-arm }
+    name: build (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
+    env:
+      TARGETS: ${{ matrix.targets }}
     defaults:
       run:
         shell: bash
@@ -59,46 +64,54 @@ jobs:
       - name: Check out the standard library
         run: git clone --depth 1 --branch "$(cat compiler/std.ref)" "$STD_REPO" std
       - name: Install musl
-        if: contains(matrix.target, 'musl')
+        if: contains(matrix.targets, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: compiler
-          key: ${{ matrix.target }}
+          key: ${{ matrix.name }}
       - working-directory: compiler
-        run: cargo build --release --locked -p vigil-cli --target ${{ matrix.target }}
+        run: |
+          for target in ${TARGETS//,/ }; do
+            cargo build --release --locked -p vigil-cli --target "$target"
+          done
       - name: Package
-        if: ${{ !contains(matrix.target, 'windows') }}
+        if: ${{ !contains(matrix.targets, 'windows') }}
         working-directory: compiler
         run: |
-          archive=vigil-${{ matrix.target }}.tar.gz
-          tar -czf "$archive" -C target/${{ matrix.target }}/release vigil
-          if command -v sha256sum >/dev/null; then
-            sha256sum "$archive" > "$archive.sha256"
-          else
-            shasum -a 256 "$archive" > "$archive.sha256"
-          fi
+          for target in ${TARGETS//,/ }; do
+            archive=vigil-$target.tar.gz
+            tar -czf "$archive" -C "target/$target/release" vigil
+            if command -v sha256sum >/dev/null; then
+              sha256sum "$archive" > "$archive.sha256"
+            else
+              shasum -a 256 "$archive" > "$archive.sha256"
+            fi
+          done
       # Windows has no `tar.gz` habit: a zip, made and hashed by PowerShell,
       # which every Windows image has. The `.sha256` has the same form as
       # the others, `<hash>  <file>`
       - name: Package (Windows)
-        if: contains(matrix.target, 'windows')
+        if: contains(matrix.targets, 'windows')
         working-directory: compiler
         shell: pwsh
         run: |
-          $archive = "vigil-${{ matrix.target }}.zip"
-          Compress-Archive -Path "target/${{ matrix.target }}/release/vigil.exe" -DestinationPath $archive
-          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
-          [IO.File]::WriteAllText("$PWD/$archive.sha256", "$hash  $archive`n")
+          foreach ($target in $env:TARGETS.Split(',')) {
+            $archive = "vigil-$target.zip"
+            Compress-Archive -Path "target/$target/release/vigil.exe" -DestinationPath $archive
+            $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLower()
+            [IO.File]::WriteAllText("$PWD/$archive.sha256", "$hash  $archive`n")
+          }
       - uses: actions/upload-artifact@v4
         with:
-          name: vigil-${{ matrix.target }}
+          name: vigil-${{ matrix.name }}
+          if-no-files-found: error
           path: |
-            compiler/vigil-${{ matrix.target }}.tar.gz*
-            compiler/vigil-${{ matrix.target }}.zip*
+            compiler/vigil-*.tar.gz*
+            compiler/vigil-*.zip*
 
   editors:
     runs-on: ubuntu-24.04
@@ -134,8 +147,11 @@ jobs:
 
   # publishing what was built, even when a target failed (a runner that
   # never came, as happens with the macOS ones): the release then lacks that
-  # target and the run is marked failed. Running the failed jobs again
-  # builds it and adds it to the same release
+  # target and the run is marked failed. Such a release is not marked as the
+  # latest, so the install scripts, which download the latest one, keep
+  # the previous release, which has every target. Running the failed jobs
+  # again builds the missing ones, adds them to the same release and marks
+  # it as the latest
   release:
     needs: [build, editors]
     if: ${{ !cancelled() }}
@@ -147,6 +163,7 @@ jobs:
     env:
       PAGES_TOKEN: ${{ secrets.PAGES_TOKEN }}
       GH_TOKEN: ${{ github.token }}
+      COMPLETE: ${{ needs.build.result == 'success' && needs.editors.result == 'success' }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -156,11 +173,14 @@ jobs:
         run: |
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+            if [ "$COMPLETE" = true ]; then
+              gh release edit "$GITHUB_REF_NAME" --latest --repo "$GITHUB_REPOSITORY"
+            fi
           else
-            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes --latest="$COMPLETE"
           fi
       - name: Rebuild the website
-        if: env.PAGES_TOKEN != ''
+        if: env.PAGES_TOKEN != '' && env.COMPLETE == 'true'
         env:
           GH_TOKEN: ${{ env.PAGES_TOKEN }}
         run: gh workflow run pages.yml --repo "$PAGES_REPO"
