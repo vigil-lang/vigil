@@ -5,7 +5,8 @@ mod measure;
 mod position;
 mod server;
 mod stdfiles;
-mod uri;
+#[doc(hidden)]
+pub mod uri;
 mod world;
 
 pub use lsp_server::Connection;

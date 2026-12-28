@@ -201,7 +201,11 @@ impl Drop for Client {
 }
 
 fn uri_of(path: &Path) -> Uri {
-    Uri::from_str(&format!("file://{}", path.display()).replace(' ', "%20")).unwrap()
+    Uri::from_str(&vigil_lsp::uri::from_path(path)).unwrap()
+}
+
+fn path_of(uri: &str) -> PathBuf {
+    vigil_lsp::uri::to_path(uri).unwrap_or_else(|| panic!("not a file: {uri}"))
 }
 
 fn position(uri: &Uri, at: Position) -> TextDocumentPositionParams {
@@ -227,7 +231,7 @@ fn scratch(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    vigil_lsp::uri::plain(&dir.canonicalize().unwrap())
 }
 
 const PROGRAM: &str = "\
@@ -315,15 +319,9 @@ fn definition_in_the_standard_library() {
         panic!("no definition: {definition:?}");
     };
 
-    let path = location
-        .uri
-        .as_str()
-        .strip_prefix("file://")
-        .unwrap()
-        .to_string();
-    assert!(path.ends_with("/net.vg"), "{path}");
-
-    assert!(Path::new(&path).starts_with(&client.std_dir), "{path}");
+    let path = path_of(location.uri.as_str());
+    assert!(path.ends_with("net.vg"), "{}", path.display());
+    assert!(path.starts_with(&client.std_dir), "{}", path.display());
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(text.contains("enum XdpAction"));
 }
@@ -651,13 +649,8 @@ fn measures_of_programs_and_the_ir() {
     assert_eq!(lenses[1], "LLVM IR");
 
     let result = command(&mut client, "vigil.showIr", &uri).unwrap();
-    let target = result["uri"]
-        .as_str()
-        .unwrap()
-        .strip_prefix("file://")
-        .unwrap()
-        .to_string();
-    assert!(Path::new(&target).starts_with(&client.cache), "{target}");
+    let target = path_of(result["uri"].as_str().unwrap());
+    assert!(target.starts_with(&client.cache), "{}", target.display());
     let ir = std::fs::read_to_string(&target).unwrap();
     assert!(ir.contains("define") && ir.contains("prog"), "{ir}");
     if !clang {
