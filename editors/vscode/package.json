@@ -2,7 +2,7 @@
   "name": "vigil",
   "displayName": "Vigil",
   "description": "Vigil, a language for eBPF: highlighting and the Vigil language server (diagnostics, completion, hover, go to definition, formatting)",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "publisher": "vigil-lang",
   "repository": {
     "type": "git",

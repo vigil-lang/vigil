@@ -1,6 +1,6 @@
 ;;; vigil-mode.el --- Major mode for Vigil, a language for eBPF  -*- lexical-binding: t; -*-
 
-;; Version: 0.1.3
+;; Version: 0.1.4
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: languages
 ;; URL: https://vigil-lang.github.io

@@ -641,11 +641,11 @@ checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
 
 [[package]]
 name = "vigil-btf"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "vigil-cli"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "clap",
  "serde",
@@ -665,7 +665,7 @@ dependencies = [
 
 [[package]]
 name = "vigil-codegen-bpf"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "object",
  "serde_json",
@@ -674,7 +674,7 @@ dependencies = [
 
 [[package]]
 name = "vigil-codegen-llvm"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "la-arena",
  "object",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "vigil-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "vigil-diagnostics"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "ariadne",
  "insta",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "vigil-driver"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde_json",
  "vigil-btf",
@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "vigil-lsp"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "lsp-server",
  "lsp-types",
@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "vigil-project"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "toml",
@@ -752,7 +752,7 @@ dependencies = [
 
 [[package]]
 name = "vigil-sema"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "insta",
  "la-arena",
@@ -765,7 +765,7 @@ dependencies = [
 
 [[package]]
 name = "vigil-syntax"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "insta",
  "logos",
@@ -775,7 +775,7 @@ dependencies = [
 
 [[package]]
 name = "vigil-target"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "insta",
  "serde",
@@ -785,7 +785,7 @@ dependencies = [
 
 [[package]]
 name = "vigil-wasm"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde_json",
  "vigil-driver",
