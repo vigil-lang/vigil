@@ -38,14 +38,23 @@ local params = {
   textDocument = vim.lsp.util.make_text_document_params(0),
   position = { line = line - 1, character = col },
 }
-local results = vim.lsp.buf_request_sync(0, "textDocument/hover", params, 5000) or {}
-local text = ""
-for _, r in pairs(results) do
-  if r.result then
-    text = r.result.contents.value
+-- the server answers in order, so on a slow machine the hover can wait
+-- behind the requests Neovim sends on attach: ask again until it answers
+local text, last = "", "no answer"
+vim.wait(20000, function()
+  local results, err = vim.lsp.buf_request_sync(0, "textDocument/hover", params, 10000)
+  last = err or vim.inspect(results)
+  for _, r in pairs(results or {}) do
+    if r.result and r.result.contents then
+      text = r.result.contents.value or ""
+    end
   end
-end
+  return text:find("add%(a: u32, b: u32%)") ~= nil
+end, 200)
 check(text:find("add%(a: u32, b: u32%)") ~= nil, "hover shows the signature of add")
+if text == "" then
+  io.stdout:write("     " .. last:gsub("\n", " ") .. "\n")
+end
 
 -- a file without errors: the code lenses of its program and the LLVM IR
 vim.cmd.edit(os.getenv("VIGIL_TEST_OK"))
